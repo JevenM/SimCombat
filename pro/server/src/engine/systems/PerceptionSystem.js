@@ -143,7 +143,7 @@ class PerceptionSystem {
 
   // 声纳检测
   checkSonarDetection(detector, target, dist) {
-    if (!detector.sonar || !target.type === 'naval') return { detected: false };
+    if (!detector.sonar || target.type !== 'naval') return { detected: false };
 
     const sonarRange = detector.sonar;
     if (dist > sonarRange) return { detected: false };

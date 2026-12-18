@@ -417,20 +417,11 @@ class Map2D {
       })
     }).addTo(this.map);
 
-    // 计算坐标转换参数
-    // 将地理坐标映射到仿真坐标 0-10000
-    const latRange = bounds[1][0] - bounds[0][0];
-    const lngRange = bounds[1][1] - bounds[0][1];
-
-    this.coordTransform = {
-      latMin: bounds[0][0],
-      lngMin: bounds[0][1],
-      latRange: latRange,
-      lngRange: lngRange,
-      // 仿真坐标范围
-      simMin: 0,
-      simMax: 10000
-    };
+    // 使用统一坐标服务生成变换，避免零范围或非法边界
+    this.coordTransform = CoordinateMath.createTransform(bounds);
+    if (!this.coordTransform) {
+      console.warn('[Map2D] 演习区域无效，已忽略坐标变换');
+    }
 
     // 添加网格
     this.addExerciseGrid(bounds);
@@ -488,44 +479,12 @@ class Map2D {
 
   // 地理坐标 -> 仿真坐标
   geoToSim(lat, lng) {
-    if (!this.coordTransform) {
-      // 无演习区域：使用固定默认原点（约 10km x 10km），与 simToGeo 互为逆变换
-      const center = this.getDefaultOrigin();
-      const latRange = Map2D.DEFAULT_LAT_RANGE;
-      const lngRange = Map2D.DEFAULT_LNG_RANGE;
-      const x = Math.round((lng - (center.lng - lngRange / 2)) / lngRange * 10000);
-      const y = Math.round((lat - (center.lat - latRange / 2)) / latRange * 10000);
-      return {
-        x: Math.max(0, Math.min(10000, x)),
-        y: Math.max(0, Math.min(10000, y))
-      };
-    }
-
-    const x = Math.round((lng - this.coordTransform.lngMin) / this.coordTransform.lngRange * 10000);
-    const y = Math.round((lat - this.coordTransform.latMin) / this.coordTransform.latRange * 10000);
-
-    return {
-      x: Math.max(0, Math.min(10000, x)),
-      y: Math.max(0, Math.min(10000, y))
-    };
+    return CoordinateMath.geoToSim(lat, lng, this.coordTransform, this.getDefaultOrigin());
   }
 
   // 仿真坐标 -> 地理坐标
   simToGeo(x, y) {
-    if (!this.coordTransform) {
-      // 没有演习区域时，使用固定默认原点（基于首次地图中心）
-      const center = this.getDefaultOrigin();
-      const latRange = Map2D.DEFAULT_LAT_RANGE;  // 约 10km
-      const lngRange = Map2D.DEFAULT_LNG_RANGE;  // 约 10km at latitude 40°
-      const lat = center.lat - latRange / 2 + (y / 10000) * latRange;
-      const lng = center.lng - lngRange / 2 + (x / 10000) * lngRange;
-      return { lat, lng };
-    }
-
-    const lng = this.coordTransform.lngMin + (x / 10000) * this.coordTransform.lngRange;
-    const lat = this.coordTransform.latMin + (y / 10000) * this.coordTransform.latRange;
-
-    return { lat, lng };
+    return CoordinateMath.simToGeo(x, y, this.coordTransform, this.getDefaultOrigin());
   }
 
   createIcons() {

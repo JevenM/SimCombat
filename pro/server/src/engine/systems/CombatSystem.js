@@ -226,11 +226,16 @@ class CombatSystem {
     const dist = Math.hypot(target.x - attacker.x, target.y - attacker.y);
     if (dist > (attacker.ecmRange || 300)) return null;
 
-    // 应用干扰效果
-    target.jammed = true;
+    // 应用干扰效果：首次干扰时保存原始属性，避免重复衰减
     target.jamLevel = (attacker.ecmPower || 0.5);
-    target.detection *= (1 - target.jamLevel);
-    target.accuracy *= (1 - target.jamLevel * 0.5);
+    if (!target.jammed) {
+      target._originalAccuracy = target.accuracy;
+      target._originalDetection = target.detection;
+    }
+    target.jammed = true;
+    target.jamDuration = (attacker.ecmDuration || 5);
+    target.detection = target._originalDetection * (1 - target.jamLevel);
+    target.accuracy = target._originalAccuracy * (1 - target.jamLevel * 0.5);
 
     return { jammed: true, level: target.jamLevel };
   }
@@ -244,9 +249,11 @@ class CombatSystem {
           e.jammed = false;
           e.jamLevel = 0;
           // 恢复原始属性
-          if (e._originalAccuracy) {
+          if (e._originalAccuracy !== undefined) {
             e.accuracy = e._originalAccuracy;
             e.detection = e._originalDetection;
+            delete e._originalAccuracy;
+            delete e._originalDetection;
           }
         }
       }

@@ -97,6 +97,10 @@ class SmartTacticalAI {
     // 获取或初始化记忆
     const memory = this.getMemory(entity.id);
 
+    // 人工命令优先于 AI 自主决策
+    const overrideResult = this.executeManualOverride(entity, allEntities, memory, dt);
+    if (overrideResult) return overrideResult;
+
     // 1. 感知阶段 - 探测目标
     const enemies = this.detectEnemies(entity, allEntities);
     const allies = this.detectAllies(entity, allEntities);
@@ -129,6 +133,49 @@ class SmartTacticalAI {
 
     // 5. 执行动作
     return this.executeAction(entity, action, enemies, allies, dt);
+  }
+
+  /**
+   * 执行人工命令覆盖：攻击指定目标、移动到指定点或原地固守
+   */
+  executeManualOverride(entity, allEntities, memory, dt) {
+    if (!entity.aiOverride) return null;
+
+    if (entity.attackTarget) {
+      let target = entity.attackTarget;
+      if (!allEntities.includes(target)) {
+        target = allEntities.find(e => e.id === (target.id || target));
+        entity.attackTarget = target || null;
+      }
+      if (!target || target.hp <= 0 || target.side === entity.side) {
+        entity.aiOverride = false;
+        entity.attackTarget = null;
+        entity.status = 'idle';
+        return null;
+      }
+      const result = this.executeAttack(entity, target, memory, dt);
+      return result ? { ...result, source: 'command' } : null;
+    }
+
+    if (entity.moveTarget) {
+      const result = this.moveToPosition(entity, entity.moveTarget.x, entity.moveTarget.y, 10, dt);
+      if (result && result.action === 'arrived') {
+        entity.aiOverride = false;
+        entity.moveTarget = null;
+        entity.status = 'idle';
+      }
+      return result ? { ...result, source: 'command' } : null;
+    }
+
+    if (entity.holdPosition) {
+      entity.vx = 0;
+      entity.vy = 0;
+      entity.status = 'deployed';
+      return { action: 'hold_position', source: 'command' };
+    }
+
+    entity.aiOverride = false;
+    return null;
   }
 
   /**

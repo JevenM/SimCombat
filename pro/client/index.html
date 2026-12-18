@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="vendor/leaflet.css" />
   <!-- Three.js（本地 vendor，离线可用） -->
   <script src="vendor/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
 </head>
 <body>
   <!-- ====== 顶部栏：全局共用的推演控制 / 视图切换 / 想定文件操作 / 运行状态 ====== -->
@@ -83,6 +84,12 @@
       <div class="tab-panels">
         <!-- ---------- 模块一：想定 ---------- -->
         <div class="tab-panel active" data-panel="scenario">
+          <div class="workflow-steps" id="workflowSteps">
+            <span class="workflow-step active" data-step="area">1 划区域</span>
+            <span class="workflow-step" data-step="deploy">2 部署</span>
+            <span class="workflow-step" data-step="target">3 设目标</span>
+            <span class="workflow-step" data-step="run">4 推演</span>
+          </div>
           <section class="panel-section">
             <h3>⚙️ 推演模式</h3>
             <div class="setting-row">
@@ -424,13 +431,18 @@
         <button id="replayPlay">▶</button>
         <input type="range" id="replaySlider" min="0" max="100" value="0">
         <span id="replayTime">0:00 / 0:00</span>
-        <select id="replaySpeed" title="回放速率" style="background:#21262d;border:1px solid #30363d;color:#c9d1d9;border-radius:4px;padding:4px 8px;font-size:12px;cursor:pointer;">
+        <select id="replaySpeed" title="回放速率">
           <option value="0.5">0.5x</option>
           <option value="1" selected>1x</option>
           <option value="1.5">1.5x</option>
           <option value="2">2x</option>
           <option value="3">3x</option>
         </select>
+        <select id="savedReplays" class="replay-select" title="已保存回放">
+          <option value="">-- 选择回放 --</option>
+        </select>
+        <button id="btnSaveReplay" title="保存当前推演">💾</button>
+        <button id="btnLoadReplay" title="读取并播放选中回放">📂</button>
         <button id="replayClose">✕</button>
       </div>
     </div>
@@ -545,21 +557,6 @@
       </section>
 
       <section class="panel-section">
-        <h3>📹 推演回放</h3>
-        <div class="setting-row">
-          <label>当前回放:</label>
-          <select id="savedReplays">
-            <option value="">-- 选择已保存回放 --</option>
-          </select>
-        </div>
-        <div class="btn-group">
-          <button id="btnSaveReplay" class="btn btn-secondary" title="保存当前推演为回放">💾 保存</button>
-          <button id="btnLoadReplay" class="btn btn-info" title="加载选定回放">📂 读取并播放</button>
-        </div>
-        <div id="replayInfo" style="margin-top:8px; padding:6px; background:#0d1117; border-radius:4px; font-size:11px; color:#8b949e; display:none;"></div>
-      </section>
-
-      <section class="panel-section">
         <h3>📜 推演日志</h3>
         <div id="logPanel" class="log-panel"></div>
         <button id="btnExportLogs" class="btn btn-secondary btn-small" style="margin-top:8px;width:100%">📥 导出日志</button>
@@ -591,6 +588,12 @@
   </script>
   <!-- 攻击动画 -->
   <script src="js/AttackAnimations.js"></script>
+  <!-- 共享坐标服务 -->
+  <script src="../shared/CoordinateMath.js"></script>
+  <!-- 场景抽象 -->
+  <script src="js/scene/SceneAdapter.js"></script>
+  <script src="js/scene/SceneRegistry.js"></script>
+  <script src="js/scene/ModelLibrary.js"></script>
   <!-- 主程序 -->
   <script src="js/Map2D.js"></script>
   <script src="js/View3D.js"></script>

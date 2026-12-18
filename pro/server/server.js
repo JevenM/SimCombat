@@ -10,6 +10,8 @@ const cors = require('cors');
 const fs = require('fs');
 
 const Simulation = require('./src/engine/Simulation');
+const StateBroadcaster = require('./src/engine/StateBroadcaster');
+const { validateCommand } = require('./src/commands/CommandRouter');
 const {
   listEquipment,
   upsertEquipment,
@@ -140,10 +142,7 @@ async function startRLTraining(options = {}, ws = null) {
 
 // 广播装备库（任一客户端修改机型参数后，让所有连接同步刷新下拉与表单）
 function broadcastEquipment() {
-  const payload = JSON.stringify({ type: 'equipment', ...listEquipment() });
-  for (const ws of clients) {
-    if (ws.readyState === WebSocket.OPEN) ws.send(payload);
-  }
+  broadcaster.broadcast({ type: 'equipment', ...listEquipment() });
 }
 
 // 启动时加载已有回放
@@ -151,6 +150,7 @@ loadReplaysFromDisk();
 
 // 客户端集合
 const clients = new Set();
+const broadcaster = new StateBroadcaster(clients, sim, WebSocket);
 
 // WebSocket连接处理
 wss.on('connection', (ws) => {
@@ -182,6 +182,17 @@ wss.on('connection', (ws) => {
 
 // 命令处理
 function handleCommand(ws, data) {
+  const validation = validateCommand(data, sim);
+  if (!validation.ok) {
+    ws.send(JSON.stringify({
+      type: 'commandResult',
+      cmd: data?.cmd,
+      success: false,
+      message: validation.error
+    }));
+    return;
+  }
+
   switch (data.cmd) {
     case 'start':
       if (!sim.isRunning) {
@@ -287,21 +298,28 @@ function handleCommand(ws, data) {
       }
       break;
 
-    case 'moveEntity':
-      if (data.entityId && data.x !== undefined && data.y !== undefined) {
-        const entity = sim.entities.find(e => e.id === data.entityId);
-        if (entity) {
-          entity.x = data.x;
-          entity.y = data.y;
-          // 重新同步高度
-          if (entity.type !== 'air' && entity.type !== 'naval') {
-            entity.z = sim.terrain.getElevation(entity.x, entity.y);
-          }
-          console.log(`Moved entity: ${data.entityId} to (${data.x}, ${data.y})`);
-          broadcastState();
+    case 'moveEntity': {
+      const entity = sim.entities.find(e => e.id === data.entityId);
+      const x = Number(data.x);
+      const y = Number(data.y);
+      const valid = entity && entity.hp > 0 && Number.isFinite(x) && Number.isFinite(y);
+      if (valid) {
+        entity.x = Math.max(0, Math.min(sim.terrain.width, x));
+        entity.y = Math.max(0, Math.min(sim.terrain.height, y));
+        if (entity.category !== 'air' && entity.category !== 'naval') {
+          entity.z = sim.terrain.getElevation(entity.x, entity.y) + (entity.height || 0);
         }
+        broadcastState();
       }
+      ws.send(JSON.stringify({
+        type: 'commandResult',
+        cmd: 'move',
+        success: !!valid,
+        entityId: data.entityId,
+        message: valid ? undefined : '实体不存在、已损失或坐标无效'
+      }));
       break;
+    }
 
     case 'commandMove':
       console.log('Received commandMove:', data.entityId, data.targetX, data.targetY);
@@ -311,7 +329,8 @@ function handleCommand(ws, data) {
           type: 'commandResult',
           cmd: 'move',
           success,
-          entityId: data.entityId
+          entityId: data.entityId,
+          message: success ? undefined : '实体不存在、已损失或坐标无效'
         }));
         broadcastState();
       }
@@ -326,7 +345,8 @@ function handleCommand(ws, data) {
           cmd: 'attack',
           success,
           entityId: data.entityId,
-          targetId: data.targetId
+          targetId: data.targetId,
+          message: success ? undefined : '单位或目标无效、已损失或属于同一阵营'
         }));
         broadcastState();
       }
@@ -340,7 +360,8 @@ function handleCommand(ws, data) {
           type: 'commandResult',
           cmd: 'hold',
           success,
-          entityId: data.entityId
+          entityId: data.entityId,
+          message: success ? undefined : '实体不存在或已损失'
         }));
         broadcastState();
       }
@@ -556,6 +577,9 @@ function handleCommand(ws, data) {
       break;
 
     case 'replay':
+      // 进入回放前停止实时推演，避免回放画面被后续 state 覆盖
+      sim.stop();
+      broadcastState();
       ws.send(JSON.stringify({
         type: 'replay',
         replay: sim.getReplay()
@@ -570,9 +594,13 @@ function handleCommand(ws, data) {
       break;
 
     case 'reset':
+      // 原位重置：保留用户当前部署，清空时间/血量/统计/回放
+      sim.resetCurrentScenario();
+      broadcastState();
+      break;
+
+    case 'loadSampleScenario':
       sim.stop();
-      // 清空战斗事件，避免在重置时产生击杀特效
-      sim.blackboard.combatEvents = [];
       sim.loadScenario(sim.sampleScenario());
       broadcastState();
       break;
@@ -609,14 +637,7 @@ function handleCommand(ws, data) {
 
 // 广播状态到所有客户端
 function broadcastState() {
-  const state = sim.getState();
-  const payload = JSON.stringify({ type: 'state', state });
-
-  for (const client of clients) {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(payload);
-    }
-  }
+  broadcaster.broadcastState();
 }
 
 // HTTP API

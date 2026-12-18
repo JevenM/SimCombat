@@ -1,5 +1,7 @@
 # SimCombat Pro 军事仿真推演系统
 
+> **状态说明**：本文中的“功能模块”描述的是目标架构与参考能力，并非全部已实现。当前实际实现为 Node.js + Express + WebSocket 服务端，Leaflet 2D 地图与 Three.js 3D 视图；CesiumJS、真实 DEM、HTN 尚未接入。缺陷清单见 `REVIEW_FINDINGS.md`，改造路线见 `ARCHITECTURE_ROADMAP.md`。
+
 ## 系统架构
 
 ### 核心参考的开源系统
@@ -12,7 +14,7 @@
 
 ## 功能模块
 
-### 1. 3D可视化引擎 (CesiumJS)
+### 1. 3D可视化引擎（目标：CesiumJS；当前：Three.js 简化视图）
 - 球面/平面双模式地图
 - 真实地形高程 (DEM支持)
 - 实体3D模型（坦克、飞机、舰艇、单兵）
@@ -27,7 +29,7 @@
   - 视野遮蔽
   - 通行性（水域、山地阻挡）
 
-### 3. 军事AI系统 (行为树+HTN)
+### 3. 军事AI系统（目标：行为树+HTN；当前：SmartTacticalAI / 行为树 / 空战AI）
 - **行为树**：实时行为决策
   - 巡逻、警戒、追击
   - 攻击、规避、撤退

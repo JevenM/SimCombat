@@ -21,6 +21,7 @@ class SimCombatApp {
     this.replayActive = false;
     this.replayPlaying = false;
     this.replaySpeed = 1; // 默认1倍速
+    this._lastCombatEventId = 0;
 
     // 单位实时状态面板：当前查看阵营 / 视角跟随阵营
     this.statusSide = 'red';
@@ -35,6 +36,9 @@ class SimCombatApp {
     this.map2d = new Map2D('map2d');
     this.view3d = new View3D('view3d');
     this.view3d.setVisible(false); // 默认隐藏3D视图
+    this.sceneRegistry = new SceneRegistry()
+      .register('map2d', new SceneAdapter(this.map2d))
+      .register('view3d', new SceneAdapter(this.view3d));
     this.statsPanel = new StatsPanel();
     if (typeof EquipmentPanel !== 'undefined') {
       this.equipmentPanel = new EquipmentPanel(this);
@@ -80,16 +84,11 @@ class SimCombatApp {
       this.updateConnectionStatus('connected');
       this.addLog('已连接到服务器', 'success');
 
-      // 连接成功后请求回放列表、装备库与 RL 策略状态
+      // 连接成功后只请求只读数据，不修改服务端现场
       this.refreshReplayList();
       this.equipmentPanel?.load();
       this.refreshRLStatus();
-
-      // 根据当前模式初始化状态
-      if (this.simMode === 'exercise') {
-        this.send({ cmd: 'clearAllEntities' });
-        console.log('演习模式：已发送清空实体命令');
-      }
+      this.send({ cmd: 'getTerrain' });
     };
 
     this.ws.onmessage = (event) => {
@@ -110,6 +109,10 @@ class SimCombatApp {
   handleMessage(data) {
     switch (data.type) {
       case 'state':
+        if (data.terrain) {
+          this.terrain = data.terrain;
+          this.map2d?.loadTerrain(this.terrain);
+        }
         this.updateState(data.state);
         break;
       case 'terrain':
@@ -144,6 +147,13 @@ class SimCombatApp {
       case 'equipment':
         this.equipmentPanel?.setDatabase(data);
         this.refreshEquipmentOptions(data.database, data.custom);
+        this.view3d?.loadModels?.(data.database || {}).then(loaded => {
+          if (loaded?.length && this.state) {
+            const showLabels = document.getElementById('showLabels')?.checked ?? false;
+            const showRange = document.getElementById('showRange')?.checked ?? false;
+            this.sceneRegistry.sync(this.state.entities, { showLabels, showRange });
+          }
+        });
         break;
       case 'rlStatus':
         this.updateRLStatus(data.status);
@@ -153,12 +163,16 @@ class SimCombatApp {
         this.addLog(`RL 训练完成：${s.episodes} 回合，Q 状态 ${s.states} 个，平均 ${s.avgSteps} 步，耗时 ${s.durationSec}s`, 'success');
         break;
       }
-      case 'commandResult':
+      case 'commandResult': {
+        const cmdNames = { move: '移动', attack: '攻击', hold: '部署' };
+        const cmdName = cmdNames[data.cmd] || data.cmd;
         if (data.success) {
-          const cmdNames = { move: '移动', attack: '攻击', hold: '部署' };
-          this.addLog(`命令执行成功: ${cmdNames[data.cmd] || data.cmd}`, 'success');
+          this.addLog(`命令执行成功: ${cmdName}`, 'success');
+        } else {
+          this.addLog(`命令执行失败: ${cmdName}${data.message ? `（${data.message}）` : ''}`, 'error');
         }
         break;
+      }
     }
   }
 
@@ -287,14 +301,15 @@ class SimCombatApp {
   }
 
   updateState(state) {
+    // 回放期间屏蔽实时状态，避免回放画面被服务端推送覆盖
+    if (this.replayActive) return;
     this.state = state;
 
     const showLabels = document.getElementById('showLabels').checked;
     const showRange = document.getElementById('showRange').checked;
 
     // 更新视图
-    this.map2d.updateEntities(state.entities, showLabels, showRange);
-    this.view3d.updateEntities(state.entities, showLabels, showRange);
+    this.sceneRegistry.sync(state.entities, { showLabels, showRange });
 
     // 更新空战对决可视化（航迹 / 导弹 / 3D 姿态）
     this.map2d?.updateDuelVisuals?.(state.missiles || [], state.trails || [], state.entities);
@@ -345,11 +360,13 @@ class SimCombatApp {
       }
     }
 
-    // 添加战斗日志
-    if (state.combatEvents && state.combatEvents.length > 0) {
-      console.log(`收到 ${state.combatEvents.length} 个战斗事件:`, state.combatEvents);
-      console.log(`当前实体数量: ${state.entities?.length || 0}`, state.entities);
-      for (const event of state.combatEvents) {
+    // 添加战斗日志：按事件 id 去重，避免同一事件在多次广播中重复消费
+    const freshEvents = (state.combatEvents || []).filter(
+      event => Number(event.id || 0) > this._lastCombatEventId
+    );
+    if (freshEvents.length > 0) {
+      for (const event of freshEvents) {
+        this._lastCombatEventId = Math.max(this._lastCombatEventId, Number(event.id || 0));
         this.addCombatLog(event);
         // 触发攻击动画
         if (this.attackAnimations) {
@@ -384,6 +401,7 @@ class SimCombatApp {
 
     document.getElementById('statusText').textContent = state.isRunning ? '推演中' : '待机';
     document.getElementById('statusText').className = state.isRunning ? 'badge running' : 'badge stopped';
+    this.updateControlsByState(state.isRunning, this.replayActive || this.replayPlaying);
 
     // 推演结束只弹一次统一的结果对话框（胜负 + 回放保存）
     if (state.isRunning) {
@@ -392,6 +410,73 @@ class SimCombatApp {
       this._endDialogShown = true;
       this.showEndGameDialog(state.stats);
     }
+  }
+
+  /**
+   * 根据推演/回放状态禁用配置与破坏性操作，避免误操作导致状态错乱
+   */
+  updateControlsByState(isRunning, isReplay) {
+    const locked = !!(isRunning || isReplay);
+    const configIds = [
+      'btnReset', 'btnClearAll', 'btnSetArea', 'btnMoveArea', 'btnResetArea',
+      'btnDeleteArea', 'editorMode', 'unitType', 'simMode', 'btnLoad',
+      'btnSaveScenario', 'btnLoadPreset', 'btnSaveReplay', 'btnLoadReplay'
+    ];
+    for (const id of configIds) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      if (el.dataset.originalTitle === undefined) {
+        el.dataset.originalTitle = el.title || '';
+      }
+      el.disabled = locked;
+      el.title = locked ? '推演或回放中不可修改配置，请先停止/退出回放' : el.dataset.originalTitle;
+    }
+
+    const configButtons = document.querySelectorAll(
+      '#equipPanel button, #aiPanel button, [data-tab="equip"] button, [data-tab="ai"] button'
+    );
+    configButtons.forEach(btn => { btn.disabled = locked; });
+
+    const workflow = document.getElementById('workflowSteps');
+    if (workflow) {
+      const steps = workflow.querySelectorAll('.workflow-step');
+      steps.forEach((step, index) => {
+        step.classList.toggle('done', locked && index < steps.length - 1);
+        step.classList.toggle('active', locked && index === steps.length - 1);
+      });
+    }
+  }
+
+  /**
+   * 统一视图切换：同步 DOM 尺寸、地图尺寸与 3D 渲染器
+   */
+  switchViewMode(mode) {
+    const map2d = document.getElementById('map2d');
+    const view3d = document.getElementById('view3d');
+    if (!map2d || !view3d) return;
+
+    if (mode === 'map2d') {
+      map2d.style.display = 'block';
+      map2d.style.width = '100%';
+      view3d.style.display = 'none';
+      this.view3d.setVisible(false);
+    } else if (mode === '3d') {
+      map2d.style.display = 'none';
+      view3d.style.display = 'block';
+      view3d.style.width = '100%';
+      this.view3d.setVisible(true);
+    } else if (mode === 'split') {
+      map2d.style.display = 'block';
+      map2d.style.width = '50%';
+      view3d.style.display = 'block';
+      view3d.style.width = '50%';
+      this.view3d.setVisible(true);
+    }
+
+    requestAnimationFrame(() => {
+      this.map2d?.map?.invalidateSize?.();
+      this.view3d?.resize?.();
+    });
   }
 
   /**
@@ -491,6 +576,9 @@ class SimCombatApp {
    * 推演结束后清理场景
    */
   cleanupAfterGame() {
+    // 同步清空服务端战场，避免下次开始旧实体复活
+    this.send({ cmd: 'clearAllEntities' });
+
     // 清除攻击动画
     if (this.attackAnimations) {
       this.attackAnimations.clearAll();
@@ -537,8 +625,7 @@ class SimCombatApp {
     const showRange = document.getElementById('showRange')?.checked ?? false;
 
     // 只更新视图，不触发攻击动画
-    this.map2d.updateEntities(state.entities, showLabels, showRange);
-    this.view3d.updateEntities(state.entities, showLabels, showRange);
+    this.sceneRegistry.sync(state.entities, { showLabels, showRange });
   }
 
   /**
@@ -638,29 +725,7 @@ class SimCombatApp {
 
     // 视图切换
     document.getElementById('viewMode')?.addEventListener('change', (e) => {
-      const mode = e.target.value;
-      const map2d = document.getElementById('map2d');
-      const view3d = document.getElementById('view3d');
-
-      if (mode === 'map2d') {
-        map2d.style.display = 'block';
-        map2d.style.width = '100%';
-        view3d.style.display = 'none';
-        this.view3d.setVisible(false);
-      } else if (mode === '3d') {
-        map2d.style.display = 'none';
-        view3d.style.display = 'block';
-        view3d.style.width = '100%';
-        this.view3d.setVisible(true);
-        this.view3d.resize();
-      } else if (mode === 'split') {
-        map2d.style.display = 'block';
-        map2d.style.width = '50%';
-        view3d.style.display = 'block';
-        view3d.style.width = '50%';
-        this.view3d.setVisible(true);
-        this.view3d.resize();
-      }
+      this.switchViewMode(e.target.value);
     });
 
     // 想定编辑器事件
@@ -677,7 +742,7 @@ class SimCombatApp {
       document.getElementById('fileInput')?.click();
     });
 
-    document.getElementById('btnSaveScenario')?.addEventListener('click', () => this.saveState());
+    // 保存想定的唯一绑定在 initScenarioEditor() 中注册
 
     // 回放管理
     this.initReplayManager();
@@ -838,6 +903,7 @@ class SimCombatApp {
     if (this.statsPanel) this.statsPanel.reset();
     this._replayTrails = new Map(); // 重放时重新累积航迹
     this.replayActive = true;       // 回放期间「单位实时状态」按回放帧取单位
+    this.updateControlsByState(!!this.state?.isRunning, true);
 
     const replayBar = document.getElementById('replayBar');
     const replaySlider = document.getElementById('replaySlider');
@@ -851,8 +917,7 @@ class SimCombatApp {
     if (this.replayInitialScene) {
       const showLabels = document.getElementById('showLabels')?.checked ?? true;
       const showRange = document.getElementById('showRange')?.checked ?? false;
-      this.map2d.updateEntities(this.replayInitialScene.entities || [], showLabels, showRange);
-      this.view3d.updateEntities(this.replayInitialScene.entities || [], showLabels, showRange);
+      this.sceneRegistry.sync(this.replayInitialScene.entities || [], { showLabels, showRange });
       this.statsPanel.update(this.replayInitialScene.stats || {}, [], false, this.replayInitialScene.time || 0);
     }
 
@@ -1070,8 +1135,7 @@ class SimCombatApp {
     const showRange = document.getElementById('showRange')?.checked ?? false;
 
     // 更新实体显示
-    this.map2d.updateEntities(entities, showLabels, showRange);
-    this.view3d.updateEntities(entities, showLabels, showRange);
+    this.sceneRegistry.sync(entities, { showLabels, showRange });
 
     // 回放帧自带的空战航迹/导弹；旧回放文件没有 trails 时，用已播放帧自行累积实时航迹
     const trails = (frame.trails && frame.trails.length > 0)
@@ -2065,8 +2129,10 @@ class SimCombatApp {
    */
   clearAllEntities() {
     // 回放中会不断重绘实体，先停止回放
-    if (this.replayPlaying) {
+    if (this.replayPlaying || this.replayActive) {
       this.stopReplay();
+      this.replayActive = false;
+      this.replay = null;
       const replayBar = document.getElementById('replayBar');
       if (replayBar) replayBar.style.display = 'none';
     }
@@ -2137,6 +2203,7 @@ class SimCombatApp {
     this.replayActive = false;
     this.replayInitialScene = null;
     this.replayFinalResult = null;
+    this.updateControlsByState(false, false);
     this.resetUnitStatusPanel();
 
     // 关闭回放控制条
@@ -2525,6 +2592,27 @@ class SimCombatApp {
   }
 
   // ========== 演习区域设置功能 ==========
+
+  /**
+   * 区域变化后保持实体地理位置不变：旧坐标反算经纬度，再用新变换重投影到服务端
+   */
+  reprojectEntitiesAfterAreaChange(applyAreaChange) {
+    const snapshot = (this.state?.entities || []).map(entity => ({
+      id: entity.id,
+      geo: this.map2d.simToGeo(entity.x, entity.y)
+    }));
+
+    applyAreaChange();
+
+    for (const item of snapshot) {
+      const sim = this.map2d.geoToSim(item.geo.lat, item.geo.lng);
+      this.send({ cmd: 'moveEntity', entityId: item.id, x: sim.x, y: sim.y });
+    }
+    if (snapshot.length > 0) {
+      this.addLog(`已重投影 ${snapshot.length} 个单位以保持地理位置`, 'info');
+    }
+  }
+
   startAreaSelection() {
     const btn = document.getElementById('btnSetArea');
     if (btn.classList.contains('active')) {
@@ -2584,8 +2672,16 @@ class SimCombatApp {
         [Math.max(startPoint.lat, endPoint.lat), Math.max(startPoint.lng, endPoint.lng)]
       ];
 
-      // 应用新的演习区域
-      this.map2d.setExerciseArea(bounds);
+      const latSpan = bounds[1][0] - bounds[0][0];
+      const lngSpan = bounds[1][1] - bounds[0][1];
+      if (latSpan < 0.0001 || lngSpan < 0.0001) {
+        this.addLog('⚠️ 演习区域过小，请拖拽出有效矩形', 'warning');
+        this.cancelAreaSelection();
+        return;
+      }
+
+      // 应用新的演习区域，并保持已有单位的地理位置
+      this.reprojectEntitiesAfterAreaChange(() => this.map2d.setExerciseArea(bounds));
       this.exerciseAreaSet = true;
       const center = this.map2d.geoToSim(
         (bounds[0][0] + bounds[1][0]) / 2,
@@ -2601,13 +2697,16 @@ class SimCombatApp {
       this._tempAreaRect = null;
     };
 
+    const onContextMenu = (e) => e.originalEvent?.preventDefault?.();
+
     // 绑定事件 - 使用 Leaflet 事件
     this.map2d.map.on('mousedown', onMouseDown);
     this.map2d.map.on('mousemove', onMouseMove);
     this.map2d.map.on('mouseup', onMouseUp);
+    this.map2d.map.on('contextmenu', onContextMenu);
 
     // 保存引用以便取消
-    this._areaSelectionHandlers = { onMouseDown, onMouseMove, onMouseUp };
+    this._areaSelectionHandlers = { onMouseDown, onMouseMove, onMouseUp, onContextMenu };
   }
 
   cancelAreaSelection() {
@@ -2629,6 +2728,9 @@ class SimCombatApp {
       this.map2d.map.off('mousedown', this._areaSelectionHandlers.onMouseDown);
       this.map2d.map.off('mousemove', this._areaSelectionHandlers.onMouseMove);
       this.map2d.map.off('mouseup', this._areaSelectionHandlers.onMouseUp);
+      if (this._areaSelectionHandlers.onContextMenu) {
+        this.map2d.map.off('contextmenu', this._areaSelectionHandlers.onContextMenu);
+      }
       this._areaSelectionHandlers = null;
     }
 
@@ -2777,15 +2879,17 @@ class SimCombatApp {
   }
 
   resetExerciseArea() {
-    // 重置为默认演习区域（北京周边）
-    this.map2d.setExerciseArea([[39.4, 115.9], [40.4, 116.9]]);
+    // 重置为默认演习区域（北京周边），保持单位地理位置
+    this.reprojectEntitiesAfterAreaChange(() => {
+      this.map2d.setExerciseArea([[39.4, 115.9], [40.4, 116.9]]);
+    });
     this.exerciseAreaSet = true;
     this.addLog('演习区域已重置为默认值', 'info');
   }
 
   // 删除演习区域
   deleteExerciseArea() {
-    this.map2d.clearExerciseArea();
+    this.reprojectEntitiesAfterAreaChange(() => this.map2d.clearExerciseArea());
     this.exerciseAreaSet = false;
     this.addLog('演习区域已删除', 'info');
   }
@@ -2827,6 +2931,10 @@ class SimCombatApp {
       startLat = latlng.lat;
       startLng = latlng.lng;
       initialBounds = bounds;
+      this._areaMoveEntitySnapshot = (this.state?.entities || []).map(entity => ({
+        id: entity.id,
+        geo: this.map2d.simToGeo(entity.x, entity.y)
+      }));
     };
 
     const onMouseMove = (e) => {
@@ -2847,14 +2955,25 @@ class SimCombatApp {
       if (!isDragging) return;
       isDragging = false;
       initialBounds = this.map2d.exerciseArea.getBounds();
-      this.addLog('演习区域已移动', 'success');
+      for (const item of this._areaMoveEntitySnapshot || []) {
+        const sim = this.map2d.geoToSim(item.geo.lat, item.geo.lng);
+        this.send({ cmd: 'moveEntity', entityId: item.id, x: sim.x, y: sim.y });
+      }
+      if ((this._areaMoveEntitySnapshot || []).length > 0) {
+        this.addLog('演习区域已移动，并已重投影已有单位', 'success');
+      } else {
+        this.addLog('演习区域已移动', 'success');
+      }
+      this._areaMoveEntitySnapshot = null;
     };
 
+    const onContextMenu = (e) => e.originalEvent?.preventDefault?.();
     this.map2d.map.on('mousedown', onMouseDown);
     this.map2d.map.on('mousemove', onMouseMove);
     this.map2d.map.on('mouseup', onMouseUp);
+    this.map2d.map.on('contextmenu', onContextMenu);
 
-    this._areaMoveHandlers = { onMouseDown, onMouseMove, onMouseUp };
+    this._areaMoveHandlers = { onMouseDown, onMouseMove, onMouseUp, onContextMenu };
   }
 
   cancelAreaMove() {
@@ -2874,6 +2993,9 @@ class SimCombatApp {
       this.map2d.map.off('mousedown', this._areaMoveHandlers.onMouseDown);
       this.map2d.map.off('mousemove', this._areaMoveHandlers.onMouseMove);
       this.map2d.map.off('mouseup', this._areaMoveHandlers.onMouseUp);
+      if (this._areaMoveHandlers.onContextMenu) {
+        this.map2d.map.off('contextmenu', this._areaMoveHandlers.onContextMenu);
+      }
       this._areaMoveHandlers = null;
     }
   }

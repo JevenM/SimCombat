@@ -13,6 +13,9 @@ class View3D {
     this.controls = null;
     this.raycaster = new THREE.Raycaster();
     this.mouse = new THREE.Vector2();
+    this.modelLibrary = typeof ModelLibrary !== 'undefined'
+      ? new ModelLibrary(THREE, 'assets/models')
+      : null;
 
     // 空战对决可视化
     this.trailLines = new Map();    // entityId -> THREE.Line
@@ -100,14 +103,32 @@ class View3D {
     this.scene.add(axesHelper);
   }
 
+  /**
+   * 异步加载装备 GLB 模型；加载失败时自动保留方块降级模型
+   */
+  async loadModels(descriptors = {}) {
+    if (!this.modelLibrary) return [];
+    const loaded = await this.modelLibrary.loadAll(descriptors);
+    return loaded;
+  }
+
   createEntityMesh(entity) {
     const color = entity.side === 'red' ? 0xdc3545 : 0x007bff;
     const group = new THREE.Group();
 
-    // 主体
+    // 主体：优先使用已加载的 GLB 装备模型
     let geometry, material, mesh;
+    let modelInstance = null;
+    if (entity.equipmentType && this.modelLibrary && this.modelLibrary.has(entity.equipmentType)) {
+      modelInstance = this.modelLibrary.createInstance(entity.equipmentType);
+      if (modelInstance) {
+        const scale = entity.visual?.scale || 1;
+        modelInstance.scale.setScalar(scale);
+        group.add(modelInstance);
+      }
+    }
 
-    switch (entity.type) {
+    if (!modelInstance) switch (entity.type) {
       case 'tank':
         geometry = new THREE.BoxGeometry(20, 10, 30);
         material = new THREE.MeshPhongMaterial({ color });

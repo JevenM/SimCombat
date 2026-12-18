@@ -1,4 +1,23 @@
 /* SimCombat Pro - 样式表 */
+@import url('https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css');
+
+:root {
+  --bg-base: #0D1117;
+  --bg-panel: #161B22;
+  --bg-raised: #21262D;
+  --text-primary: #FFFFFF;
+  --text-secondary: #C9D1D9;
+  --text-muted: #8B949E;
+  --accent-primary: #E94560;
+  --accent-green: #238636;
+  --accent-blue: #1F6FEB;
+  --warning: #9E6A03;
+  --danger: #DA3633;
+  --border: #30363D;
+  --radius: 8px;
+  --shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+
 * { margin: 0; padding: 0; box-sizing: border-box; }
 
 body {
@@ -1262,3 +1281,77 @@ body { display: flex; flex-direction: column; }
 }
 .stats-panel .panel-section { margin-bottom: 10px; }
 .stats-panel .panel-section .stats-card:last-child { margin-bottom: 0; }
+
+/* ====== 工作台重构：状态门禁 / 引导步骤 / 响应式 ====== */
+.btn:disabled,
+.btn-toolbar:disabled,
+select:disabled,
+input:disabled {
+  opacity: 0.42;
+  cursor: not-allowed !important;
+  transform: none !important;
+  filter: grayscale(0.4);
+}
+
+.log-entry.warning {
+  background: rgba(158, 106, 3, 0.12);
+  border-left: 3px solid var(--warning);
+  color: #f0c674;
+}
+
+.workflow-steps {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+.workflow-step {
+  flex: 1;
+  padding: 5px 4px;
+  text-align: center;
+  font-size: 10px;
+  color: var(--text-muted);
+  background: rgba(33, 38, 45, 0.8);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  transition: all 0.2s;
+}
+.workflow-step.active {
+  color: #fff;
+  background: rgba(233, 69, 96, 0.18);
+  border-color: var(--accent-primary);
+  box-shadow: 0 0 8px rgba(233, 69, 96, 0.25);
+}
+.workflow-step.done {
+  color: #7ee787;
+  border-color: rgba(35, 134, 54, 0.6);
+}
+
+.viewer-container .view {
+  transition: opacity 0.2s ease;
+}
+
+.replay-select {
+  padding: 4px 6px;
+  background: var(--bg-base);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  max-width: 160px;
+}
+
+@media (max-width: 1280px) {
+  .control-panel { width: 240px; }
+  .stats-panel { width: 250px; }
+  .panel-toggle.left { left: 240px; }
+  .panel-toggle.right { right: 250px; }
+  .brand-sub { display: none; }
+}
+
+@media (max-width: 900px) {
+  .toolbar { justify-content: flex-start; overflow-x: auto; }
+  .header-status { display: none; }
+  .control-panel { width: 210px; }
+  .stats-panel { display: none; }
+  .panel-toggle.right { display: none; }
+}

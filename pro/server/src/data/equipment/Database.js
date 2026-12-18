@@ -532,6 +532,27 @@ const DEFAULT_AIR_COMBAT = {
   minSpeedMs: 60, maxSpeedMs: 250, flares: 0
 };
 
+// 装备视觉资源描述：3D 模型、缩放、材质与 LOD 预留
+const EquipmentVisuals = {
+  tank: { model: 'tank.glb', scale: 1, materials: {}, lod: [], mountPoints: {} },
+  apc: { model: 'apc.glb', scale: 1, materials: {}, lod: [], mountPoints: {} },
+  fighter: { model: 'fighter.glb', scale: 1, materials: {}, lod: [], mountPoints: {} },
+  fighter_heavy: { model: 'fighter.glb', scale: 1.1, materials: {}, lod: [], mountPoints: {} },
+  fighter_light: { model: 'fighter.glb', scale: 0.9, materials: {}, lod: [], mountPoints: {} },
+  helicopter: { model: 'helicopter.glb', scale: 1, materials: {}, lod: [], mountPoints: {} },
+  destroyer: { model: 'ship.glb', scale: 1, materials: {}, lod: [], mountPoints: {} },
+  frigate: { model: 'ship.glb', scale: 0.9, materials: {}, lod: [], mountPoints: {} },
+  carrier: { model: 'ship.glb', scale: 1.6, materials: {}, lod: [], mountPoints: {} },
+  landing_ship: { model: 'ship.glb', scale: 1.2, materials: {}, lod: [], mountPoints: {} },
+  submarine: { model: 'ship.glb', scale: 0.8, materials: {}, lod: [], mountPoints: {} }
+};
+
+for (const [key, visual] of Object.entries(EquipmentVisuals)) {
+  if (EquipmentDatabase[key] && !EquipmentDatabase[key].visual) {
+    EquipmentDatabase[key].visual = visual;
+  }
+}
+
 // 为所有空中单位挂载空战参数
 for (const [key, data] of Object.entries(EquipmentDatabase)) {
   if (data.type === 'air') {
@@ -729,6 +750,7 @@ module.exports = {
   EquipmentCounters,
   getDamageModifier,
   EquipmentDescriptions,
+  EquipmentVisuals,
   AIR_COMBAT_PROFILES,
   DEFAULT_AIR_COMBAT,
   isAirEntity,

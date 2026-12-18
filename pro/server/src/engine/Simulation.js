@@ -48,6 +48,9 @@ class Simulation {
     this.entityBehaviors = new Map(); // entityId -> BehaviorTree
     this.nextEntityId = 1;
 
+    // 当前想定（重置时复用，不被示例想定覆盖）
+    this.currentScenario = null;
+
     // 回放记录
     this.replay = [];
     this.replayEnabled = config.replayEnabled !== false;
@@ -64,6 +67,9 @@ class Simulation {
       startTime: null,
       endTime: null
     };
+
+    // 战斗事件序号，用于客户端去重消费
+    this.eventSeq = 0;
 
     // 初始化黑板（AI共享数据）
     this.blackboard = {
@@ -258,6 +264,7 @@ class Simulation {
 
   // 加载想定
   loadScenario(scenario) {
+    this.currentScenario = scenario;
     this.time = 0;
     this.stepCount = 0;
     this.entities = [];
@@ -279,6 +286,30 @@ class Simulation {
 
     this.updateStats();
     this.recordFrame();
+  }
+
+  /**
+   * 原位重置：保留当前兵力部署，仅重置时间、血量、统计与回放
+   */
+  resetCurrentScenario() {
+    const scenario = {
+      name: this.currentScenario?.name || '当前想定',
+      entities: this.entities.map(e => ({
+        id: e.id,
+        side: e.side,
+        equipmentType: e.equipmentType,
+        name: e.name,
+        x: e.x,
+        y: e.y,
+        z: e.z,
+        heading: e.heading,
+        aiType: e.aiType
+      }))
+    };
+    this.stop();
+    this.blackboard.combatEvents = [];
+    this.loadScenario(scenario);
+    return this.getState();
   }
 
   // 生成示例想定 - 小规模近距离对战
@@ -318,6 +349,7 @@ class Simulation {
 
     // 2. 感知更新 - 所有单位探测敌情
     this.perception.updatePerception(this.entities);
+    this.combat.updateECM(this.entities, this.dt);
 
     // 3a. 空战对决：空中单位由 AirCombatSystem 接管（BFM 子步推进）
     if (this.duelMode) {
@@ -863,6 +895,9 @@ class Simulation {
 
   // 获取状态
   getState() {
+    for (const event of this.blackboard.combatEvents || []) {
+      if (!event.id) event.id = ++this.eventSeq;
+    }
     return {
       stepCount: this.stepCount,
       time: this.time,
