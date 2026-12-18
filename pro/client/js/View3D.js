@@ -23,7 +23,10 @@ class View3D {
     this.effects = [];              // 爆炸等临时特效
     this.followDuel = false;        // 双机跟随相机
     this.followSide = null;         // 单阵营跟随（'red' | 'blue' | null）
-    this.airTargets = [];           // 最近一次更新的空中单位（跟随相机用）
+    this.cameraMode = 'free';       // 'free' | 'followSide' | 'followDuel'
+    this.orbitTarget = new THREE.Vector3(5000, 0, 5000); // 相机轨道中心：缩放/旋转围绕该点
+    this.airTargets = [];           // 最近一次更新的空中单位（双机跟随相机用）
+    this.allEntities = [];          // 最近一次更新的全部实体（单阵营跟随用）
     this.explodedIds = new Set();   // 已生成爆炸特效的实体
 
     this.init();
@@ -39,7 +42,7 @@ class View3D {
     this.camera = new THREE.PerspectiveCamera(45, aspect, 1, 50000);
     // 设置相机位置：战场中心上方，斜向俯瞰
     this.camera.position.set(5000, 12000, 8000);
-    this.camera.lookAt(5000, 0, 5000);
+    this.camera.lookAt(this.orbitTarget);
 
     // 渲染器
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
@@ -68,11 +71,12 @@ class View3D {
   }
 
   createGround() {
-    // 创建仿真区域地面 (10000 x 10000 米)
     const width = 10000;
     const depth = 10000;
 
-    // 主地面
+    this.terrainGroup = new THREE.Group();
+    this.terrainGroup.name = 'terrain';
+
     const geometry = new THREE.PlaneGeometry(width, depth);
     const material = new THREE.MeshLambertMaterial({
       color: 0x1a2332,
@@ -82,34 +86,155 @@ class View3D {
     ground.rotation.x = -Math.PI / 2;
     ground.position.set(width/2, 0, depth/2);
     ground.receiveShadow = true;
-    this.scene.add(ground);
+    this.groundMesh = ground;
+    this.terrainGroup.add(ground);
 
-    // 网格线 - 每1000米一条
     const gridHelper = new THREE.GridHelper(width, 10, 0x4a5568, 0x2d3748);
     gridHelper.position.set(width/2, 0.5, depth/2);
-    this.scene.add(gridHelper);
+    this.terrainGroup.add(gridHelper);
 
-    // 边界线
     const edges = new THREE.EdgesGeometry(geometry);
-    const lineMaterial = new THREE.LineBasicMaterial({ color: 0xe94560, linewidth: 2 });
+    const lineMaterial = new THREE.LineBasicMaterial({ color: 0x8B949E, linewidth: 2 });
     const border = new THREE.LineSegments(edges, lineMaterial);
     border.rotation.x = -Math.PI / 2;
     border.position.set(width/2, 1, depth/2);
-    this.scene.add(border);
+    this.terrainGroup.add(border);
 
-    // 坐标轴指示器 (在左下角)
+    this.terrainVisible = false;
+    this.terrainGroup.visible = false;
+    this.scene.add(this.terrainGroup);
+
     const axesHelper = new THREE.AxesHelper(500);
     axesHelper.position.set(100, 10, 100);
     this.scene.add(axesHelper);
   }
 
   /**
-   * 异步加载装备 GLB 模型；加载失败时自动保留方块降级模型
+   * 用服务端地形栅格重建 3D 高程网格与分类着色
+   */
+  loadTerrain(data) {
+    const cols = data?.cols;
+    const rows = data?.rows;
+    const elevation = data?.elevation;
+    const terrainType = data?.terrainType;
+    const width = data?.width || 10000;
+    const depth = data?.height || 10000;
+    if (!cols || !rows || !elevation || elevation.length !== cols * rows) return;
+
+    if (this.terrainGroup) {
+      this.scene.remove(this.terrainGroup);
+      this.terrainGroup.traverse(obj => {
+        if (obj.geometry) obj.geometry.dispose();
+        if (obj.material) {
+          if (Array.isArray(obj.material)) obj.material.forEach(m => m.dispose());
+          else obj.material.dispose();
+        }
+      });
+    }
+
+    const geometry = new THREE.PlaneGeometry(width, depth, cols - 1, rows - 1);
+    const positions = geometry.attributes.position;
+    const colors = new Float32Array(positions.count * 3);
+    const palette = {
+      0: new THREE.Color(0x394151),
+      1: new THREE.Color(0x2f4a3a),
+      2: new THREE.Color(0x4a4f56),
+      3: new THREE.Color(0x5a5148),
+      4: new THREE.Color(0x2c3e50),
+      5: new THREE.Color(0x5a5343),
+      6: new THREE.Color(0x3d4a3a)
+    };
+
+    for (let i = 0; i < positions.count; i++) {
+      const elev = elevation[i] || 0;
+      positions.setZ(i, elev);
+      const type = terrainType?.[i] ?? 0;
+      const color = palette[type] || palette[0];
+      const shade = Math.min(1.25, 0.75 + elev / 500);
+      colors[i * 3] = color.r * shade;
+      colors[i * 3 + 1] = color.g * shade;
+      colors[i * 3 + 2] = color.b * shade;
+    }
+    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geometry.computeVertexNormals();
+
+    const material = new THREE.MeshLambertMaterial({
+      vertexColors: true,
+      side: THREE.DoubleSide
+    });
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.set(width / 2, 0, depth / 2);
+    mesh.receiveShadow = true;
+    mesh.name = 'terrainMesh';
+
+    this.terrainGroup = new THREE.Group();
+    this.terrainGroup.name = 'terrain';
+    this.terrainGroup.add(mesh);
+
+    const edges = new THREE.EdgesGeometry(new THREE.PlaneGeometry(width, depth));
+    const border = new THREE.LineSegments(
+      edges,
+      new THREE.LineBasicMaterial({ color: 0x8B949E })
+    );
+    border.rotation.x = -Math.PI / 2;
+    border.position.set(width / 2, 30, depth / 2);
+    this.terrainGroup.add(border);
+
+    this.groundMesh = mesh;
+    this.terrainGroup.visible = this.terrainVisible !== false;
+    this.scene.add(this.terrainGroup);
+  }
+
+  setTerrainVisible(show) {
+    this.terrainVisible = !!show;
+    if (this.terrainGroup) this.terrainGroup.visible = this.terrainVisible;
+  }
+
+  /**
+   * 将相机调整到能完整看到仿真区域边界的俯瞰视角
+   */
+  fitAreaBounds(width = 10000, depth = 10000) {
+    if (!this.camera) return;
+    const aspect = this.camera.aspect || 1;
+    const vFov = (this.camera.fov * Math.PI) / 180;
+    const dist = Math.max(
+      depth / (2 * Math.tan(vFov / 2)),
+      width / (2 * Math.tan(vFov / 2) * aspect)
+    ) * 1.15;
+    const cx = width / 2;
+    const cz = depth / 2;
+    this.orbitTarget.set(cx, 0, cz);
+    this.camera.position.set(cx, dist * 0.95, cz + dist * 0.35);
+    this.camera.lookAt(this.orbitTarget);
+  }
+
+  /**
+   * 只保存装备视觉描述，模型在实体首次出现时按需加载
+   */
+  setModelDescriptors(descriptors = {}) {
+    this.modelDescriptors = descriptors;
+  }
+
+  /**
+   * 兼容旧调用：不再启动时加载全部模型
    */
   async loadModels(descriptors = {}) {
-    if (!this.modelLibrary) return [];
-    const loaded = await this.modelLibrary.loadAll(descriptors);
-    return loaded;
+    this.setModelDescriptors(descriptors);
+    return [];
+  }
+
+  /**
+   * 确保某个装备模型已加载，失败时保留降级几何体
+   */
+  async ensureModel(equipmentType) {
+    if (!equipmentType || !this.modelLibrary || this.modelLibrary.has(equipmentType)) return false;
+    const descriptor = this.modelDescriptors?.[equipmentType];
+    if (!descriptor?.model) return false;
+    const url = `${this.modelLibrary.basePath}/${descriptor.model}`;
+    const model = await this.modelLibrary.load(equipmentType, url);
+    if (model) this.onModelsLoaded?.();
+    return !!model;
   }
 
   createEntityMesh(entity) {
@@ -119,11 +244,24 @@ class View3D {
     // 主体：优先使用已加载的 GLB 装备模型
     let geometry, material, mesh;
     let modelInstance = null;
+    if (entity.equipmentType && this.modelLibrary && !this.modelLibrary.has(entity.equipmentType)) {
+      this.ensureModel(entity.equipmentType);
+    }
     if (entity.equipmentType && this.modelLibrary && this.modelLibrary.has(entity.equipmentType)) {
       modelInstance = this.modelLibrary.createInstance(entity.equipmentType);
       if (modelInstance) {
         const scale = entity.visual?.scale || 1;
         modelInstance.scale.setScalar(scale);
+        const tint = entity.side === 'red'
+          ? new THREE.Color(0xffb3b0)
+          : entity.side === 'blue'
+            ? new THREE.Color(0xb3d4ff)
+            : null;
+        if (tint) {
+          modelInstance.traverse(child => {
+            if (child.isMesh && child.material?.color) child.material.color.multiply(tint);
+          });
+        }
         group.add(modelInstance);
       }
     }
@@ -407,35 +545,36 @@ class View3D {
    */
   setFollowDuel(enabled) {
     this.followDuel = !!enabled;
-    if (this.followDuel) this.followSide = null;
-    if (!this.followDuel && !this.followSide && this.camera) {
-      // 恢复全局俯瞰视角
-      this.camera.position.set(5000, 12000, 8000);
-      this.camera.lookAt(5000, 0, 5000);
+    if (this.followDuel) {
+      this.followSide = null;
+      this.cameraMode = 'followDuel';
+    } else if (this.cameraMode === 'followDuel') {
+      this.cameraMode = 'free';
     }
   }
 
   /**
-   * 单阵营跟随相机：只锁定指定阵营的空中单位（与双机跟随互斥）
+   * 单阵营跟随相机：锁定指定阵营的单位（与双机跟随互斥）
    */
   setFollowSide(side) {
     this.followSide = side || null;
-    if (this.followSide) this.followDuel = false;
+    if (this.followSide) {
+      this.followDuel = false;
+      this.cameraMode = 'followSide';
+    } else if (this.cameraMode === 'followSide') {
+      this.cameraMode = 'free';
+    }
   }
 
   updateFollowCamera() {
-    if (!this.camera || this.airTargets.length === 0) return;
-    if (!this.followDuel && !this.followSide) return;
+    if (!this.camera || this.cameraMode === 'free') return;
 
-    let list = this.airTargets.filter(e => (e.hp ?? 1) > 0);
+    // 单阵营跟随只看指定阵营，不再因「没有空中单位」而提前退出，
+    // 否则红/蓝方地面单位点击跟随会失效、表现为视角跳到角落
+    const list = (this.cameraMode === 'followSide'
+      ? this.allEntities.filter(e => e.side === this.followSide)
+      : this.airTargets.slice()).filter(e => (e.hp ?? 1) > 0);
     if (list.length === 0) return;
-
-    // 单阵营跟随：该阵营暂无存活空中单位时保持当前视角，等单位出现再接管
-    if (this.followSide) {
-      const sideList = list.filter(e => e.side === this.followSide);
-      if (sideList.length === 0) return;
-      list = sideList;
-    }
 
     const cx = list.reduce((s, e) => s + e.x, 0) / list.length;
     const cy = list.reduce((s, e) => s + e.y, 0) / list.length;
@@ -448,17 +587,19 @@ class View3D {
     }
     const dist = Math.min(9000, Math.max(1200, spread * 2.2 + 1500));
 
-    const target = new THREE.Vector3(cx, cz, cy);
+    // 同步轨道中心：跟随、聚焦与手动缩放围绕同一个点，避免视角漂移
+    this.orbitTarget.set(cx, cz, cy);
     const dir = new THREE.Vector3(0.6, 0.75, 0.9).normalize().multiplyScalar(dist);
-    this.camera.position.lerp(target.clone().add(dir), 0.12);
-    this.camera.lookAt(target);
+    this.camera.position.lerp(this.orbitTarget.clone().add(dir), 0.12);
+    this.camera.lookAt(this.orbitTarget);
   }
 
   updateEntities(entities, showLabels = true, showRange = false) {
     const currentIds = new Set();
 
-    // 记录空中单位，供双机跟随相机使用
+    // 记录实体快照，供双机/单阵营跟随相机使用
     this.airTargets = entities.filter(e => this.isAirType(e));
+    this.allEntities = entities;
 
     for (const entity of entities) {
       currentIds.add(entity.id);
@@ -507,7 +648,7 @@ class View3D {
     } else if (entity.type === 'ship' || entity.type === 'submarine' || entity.type === 'destroyer' || entity.type === 'carrier' || entity.type === 'landing_ship') {
       mesh.position.y = 5; // 船在水面
     } else {
-      mesh.position.y = 3; // 地面单位稍微抬高
+      mesh.position.y = (entity.z ?? 0) + 3; // 贴合地形高程
     }
 
     // 更新射程圈显示
@@ -527,6 +668,7 @@ class View3D {
       this.raycaster.setFromCamera(this.mouse, this.camera);
       const intersects = this.raycaster.intersectObjects(this.scene.children, true);
 
+      let entityClicked = false;
       for (const intersect of intersects) {
         let obj = intersect.object;
         while (obj.parent && !obj.userData.entityId) {
@@ -534,7 +676,16 @@ class View3D {
         }
         if (obj.userData.entityId) {
           this.onEntityClick?.(obj.userData.entityId);
+          entityClicked = true;
           break;
+        }
+      }
+
+      if (!entityClicked) {
+        const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+        const point = new THREE.Vector3();
+        if (this.raycaster.ray.intersectPlane(groundPlane, point)) {
+          this.onGroundClick?.({ x: point.x, y: point.z });
         }
       }
     });
@@ -545,10 +696,20 @@ class View3D {
     let isRotating = false;
     let previousMousePosition = { x: 0, y: 0 };
 
-    // 相机目标点（战场中心）
-    const target = new THREE.Vector3(5000, 0, 5000);
+    // 相机目标点：使用实例级轨道中心，保证手动操作与 focus/fit/follow 同步
+    const target = this.orbitTarget;
+
+    // 用户一旦手动操作相机就退出跟随，避免下一帧被跟随相机拉回、表现为无法缩放
+    const releaseFollow = () => {
+      if (this.cameraMode === 'free') return;
+      this.cameraMode = 'free';
+      this.followSide = null;
+      this.followDuel = false;
+      this.onUserCameraControl?.();
+    };
 
     this.renderer.domElement.addEventListener('mousedown', (e) => {
+      releaseFollow();
       isDragging = true;
       previousMousePosition = { x: e.clientX, y: e.clientY };
 
@@ -613,6 +774,7 @@ class View3D {
     // 滚轮缩放
     this.renderer.domElement.addEventListener('wheel', (e) => {
       e.preventDefault();
+      releaseFollow();
       const scale = e.deltaY > 0 ? 1.1 : 0.9;
       const offset = new THREE.Vector3().subVectors(this.camera.position, target);
       offset.multiplyScalar(scale);
@@ -654,12 +816,25 @@ class View3D {
   focusOnPosition(x, y, z = 0, dist = 2200) {
     if (!this.camera) return;
 
-    const target = new THREE.Vector3(x, z || 0, y); // Three.js Z 对应仿真的 Y
+    // 同步轨道中心，使后续滚轮缩放/拖拽围绕当前聚焦的阵营或单位
+    this.orbitTarget.set(x, z || 0, y); // Three.js Z 对应仿真的 Y
     const distance = Math.max(600, dist);
     const dir = new THREE.Vector3(0.6, 0.75, 0.9).normalize().multiplyScalar(distance);
 
-    this.camera.position.copy(target).add(dir);
-    this.camera.lookAt(target);
+    this.camera.position.copy(this.orbitTarget).add(dir);
+    this.camera.lookAt(this.orbitTarget);
+  }
+
+  /** 退出所有跟随并恢复全局俯瞰；重置轨道中心后可自由缩放/旋转 */
+  resetCamera() {
+    this.followSide = null;
+    this.followDuel = false;
+    this.cameraMode = 'free';
+    this.orbitTarget.set(5000, 0, 5000);
+    if (this.camera) {
+      this.camera.position.set(5000, 12000, 8000);
+      this.camera.lookAt(this.orbitTarget);
+    }
   }
 
   destroy() {

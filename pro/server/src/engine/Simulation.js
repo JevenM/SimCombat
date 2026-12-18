@@ -164,6 +164,7 @@ class Simulation {
       name: config.name || equipData.name,
       side: config.side,
       equipmentType: config.equipmentType,
+      visual: equipData.visual,
       type: equipData.type,
       // category 保留兵种类别（air/ground/naval），type 会被装备键名覆盖
       category: equipData.category || equipData.type,
@@ -280,8 +281,24 @@ class Simulation {
       );
     }
 
+    // 按地形适配初始部署：舰艇入水、地面单位避开水域与不适配地形；
+    // 原位重置（deployByTerrain=false）只保证可通行，不改变既有部署
+    const deployed = [];
+    const adaptToTerrain = scenario.deployByTerrain !== false;
     for (const entConfig of scenario.entities || []) {
-      this.createEntity(entConfig);
+      const equip = getEquipment(entConfig.equipmentType);
+      const mobility = equip?.mobility || 'wheeled';
+      const x = Number(entConfig.x) || 0;
+      const y = Number(entConfig.y) || 0;
+      const fitted = adaptToTerrain
+        ? this.terrain.findDeploymentSpot(x, y, mobility, deployed)
+        : this.terrain.findNearestPassable(x, y, mobility);
+      if (fitted) {
+        this.createEntity({ ...entConfig, x: fitted.x, y: fitted.y });
+        deployed.push(fitted);
+      } else {
+        console.warn(`[想定适配] ${entConfig.equipmentType} 无可用地形位置，已跳过`);
+      }
     }
 
     this.updateStats();
@@ -294,6 +311,7 @@ class Simulation {
   resetCurrentScenario() {
     const scenario = {
       name: this.currentScenario?.name || '当前想定',
+      deployByTerrain: false,
       entities: this.entities.map(e => ({
         id: e.id,
         side: e.side,
@@ -826,6 +844,7 @@ class Simulation {
       name: e.name,
       side: e.side,
       equipmentType: e.equipmentType,
+      visual: e.visual,
       type: e.type,
       category: e.category,
       x: Math.round(e.x),

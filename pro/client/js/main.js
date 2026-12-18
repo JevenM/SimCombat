@@ -1,6 +1,106 @@
 /**
  * SimCombat Pro - 主程序
  */
+(function ensureCoordinateMathFallback() {
+  if (typeof window === 'undefined' || window.CoordinateMath) return;
+
+  const DEFAULT_BOUNDS = [[39.4, 115.9], [40.4, 116.9]];
+  const SIM_MIN = 0;
+  const SIM_MAX = 10000;
+  const DEFAULT_LAT_RANGE = 0.09;
+  const DEFAULT_LNG_RANGE = 0.11;
+
+  const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+  const normalizeBounds = (bounds) => {
+    if (!Array.isArray(bounds) || bounds.length !== 2) return null;
+    const [a, b] = bounds;
+    if (!Array.isArray(a) || !Array.isArray(b)) return null;
+    if (![a[0], a[1], b[0], b[1]].every(Number.isFinite)) return null;
+    return [
+      [Math.min(a[0], b[0]), Math.min(a[1], b[1])],
+      [Math.max(a[0], b[0]), Math.max(a[1], b[1])]
+    ];
+  };
+  const isAreaValid = (bounds) => {
+    const b = normalizeBounds(bounds);
+    return !!b && b[1][0] - b[0][0] > 0 && b[1][1] - b[0][1] > 0;
+  };
+  const createTransform = (bounds) => {
+    const b = normalizeBounds(bounds);
+    if (!b) return null;
+    return {
+      latMin: b[0][0],
+      lngMin: b[0][1],
+      latRange: b[1][0] - b[0][0],
+      lngRange: b[1][1] - b[0][1],
+      simMin: SIM_MIN,
+      simMax: SIM_MAX
+    };
+  };
+  const geoToSim = (lat, lng, transform, defaultOrigin) => {
+    if (transform) {
+      const x = ((Number(lng) - transform.lngMin) / transform.lngRange) * SIM_MAX;
+      const y = ((Number(lat) - transform.latMin) / transform.latRange) * SIM_MAX;
+      return { x: Math.round(clamp(x, SIM_MIN, SIM_MAX)), y: Math.round(clamp(y, SIM_MIN, SIM_MAX)) };
+    }
+    const origin = defaultOrigin || { lat: 39.4, lng: 115.9 };
+    const x = ((Number(lng) - (origin.lng - DEFAULT_LNG_RANGE / 2)) / DEFAULT_LNG_RANGE) * SIM_MAX;
+    const y = ((Number(lat) - (origin.lat - DEFAULT_LAT_RANGE / 2)) / DEFAULT_LAT_RANGE) * SIM_MAX;
+    return { x: Math.round(clamp(x, SIM_MIN, SIM_MAX)), y: Math.round(clamp(y, SIM_MIN, SIM_MAX)) };
+  };
+  const simToGeo = (x, y, transform, defaultOrigin) => {
+    if (transform) {
+      return {
+        lat: transform.latMin + (Number(y) / SIM_MAX) * transform.latRange,
+        lng: transform.lngMin + (Number(x) / SIM_MAX) * transform.lngRange
+      };
+    }
+    const origin = defaultOrigin || { lat: 39.4, lng: 115.9 };
+    return {
+      lat: origin.lat - DEFAULT_LAT_RANGE / 2 + (Number(y) / SIM_MAX) * DEFAULT_LAT_RANGE,
+      lng: origin.lng - DEFAULT_LNG_RANGE / 2 + (Number(x) / SIM_MAX) * DEFAULT_LNG_RANGE
+    };
+  };
+
+  window.CoordinateMath = {
+    SIM_MIN,
+    SIM_MAX,
+    DEFAULT_BOUNDS,
+    DEFAULT_LAT_RANGE,
+    DEFAULT_LNG_RANGE,
+    clamp,
+    normalizeBounds,
+    isAreaValid,
+    createTransform,
+    geoToSim,
+    simToGeo
+  };
+})();
+
+const SCENARIO_TEMPLATE_NAMES = {
+  blank: '空白想定 · 从零部署',
+  skirmish: '遭遇战（近距离）',
+  urban: '城市巷战（近距离）',
+  assault: '进攻作战（中距离）',
+  combined: '联合作战（多兵种）',
+  firepower: '火力打击（炮兵支援）',
+  asymmetric: '非对称作战（游击战）',
+  airduel: '空战对决 · 双机格斗'
+};
+const PRESET_TEMPLATE_IDS = new Set(
+  Object.keys(SCENARIO_TEMPLATE_NAMES).filter(id => id !== 'blank' && id !== 'airduel')
+);
+const TEMPLATE_TERRAIN = {
+  blank: 'mixed',
+  skirmish: 'mixed',
+  urban: 'urban',
+  assault: 'mountain',
+  combined: 'mixed',
+  firepower: 'desert',
+  asymmetric: 'urban',
+  airduel: 'plain'
+};
+
 class SimCombatApp {
   constructor() {
     this.ws = null;
@@ -36,6 +136,12 @@ class SimCombatApp {
     this.map2d = new Map2D('map2d');
     this.view3d = new View3D('view3d');
     this.view3d.setVisible(false); // 默认隐藏3D视图
+    // 用户在 3D 画布上手动缩放/拖拽时静默退出跟随，仅同步按钮，不重置相机
+    this.view3d.onUserCameraControl = () => {
+      if (!this.followSide) return;
+      this.followSide = null;
+      this.syncViewButtons();
+    };
     this.sceneRegistry = new SceneRegistry()
       .register('map2d', new SceneAdapter(this.map2d))
       .register('view3d', new SceneAdapter(this.view3d));
@@ -44,10 +150,12 @@ class SimCombatApp {
       this.equipmentPanel = new EquipmentPanel(this);
     }
 
-    // 演习模式默认不显示演习区域
-    this.simMode = 'exercise';
+    // 想定模板：blank 从零部署 / skirmish 预设对抗 / airduel 空战对决
+    // simMode 保留为兼容别名，但不再是“模式”，只是当前模板的标识
+    this.scenarioTemplate = 'blank';
+    this.simMode = this.scenarioTemplate;
     this.exerciseAreaSet = false;
-    this.map2d.clearExerciseArea();
+    this.installDefaultCoordinateFrame();
 
     // 初始化攻击动画管理器 - 立即创建（地图init是同步的）
     this.attackAnimations = null;
@@ -62,6 +170,7 @@ class SimCombatApp {
       const entity = this.state?.entities.find(e => e.id === id);
       if (entity) this.onEntityClick(entity);
     };
+    this.view3d.onGroundClick = (pos) => this.handleWorldClick(pos);
 
     // 绑定事件
     this.bindEvents();
@@ -112,15 +221,25 @@ class SimCombatApp {
         if (data.terrain) {
           this.terrain = data.terrain;
           this.map2d?.loadTerrain(this.terrain);
+          this.view3d?.loadTerrain?.(this.terrain);
         }
         this.updateState(data.state);
         break;
-      case 'terrain':
+      case 'terrain': {
         this.terrain = data.terrain;
+        if (data.autoShow) {
+          const checkbox = document.getElementById('showTerrain');
+          if (checkbox) checkbox.checked = true;
+        }
+        const showTerrain = data.autoShow || !!document.getElementById('showTerrain')?.checked;
         if (this.map2d && this.terrain) {
           this.map2d.loadTerrain(this.terrain);
+          if (showTerrain) this.map2d.showTerrainOverlay(true);
         }
+        this.view3d?.loadTerrain?.(this.terrain);
+        if (this.view3d && showTerrain) this.view3d.setTerrainVisible?.(true);
         break;
+      }
       case 'replay':
         this.replay = data.replay;
         this.replayInitialScene = data.initialScene || null;
@@ -147,13 +266,13 @@ class SimCombatApp {
       case 'equipment':
         this.equipmentPanel?.setDatabase(data);
         this.refreshEquipmentOptions(data.database, data.custom);
-        this.view3d?.loadModels?.(data.database || {}).then(loaded => {
-          if (loaded?.length && this.state) {
-            const showLabels = document.getElementById('showLabels')?.checked ?? false;
-            const showRange = document.getElementById('showRange')?.checked ?? false;
-            this.sceneRegistry.sync(this.state.entities, { showLabels, showRange });
-          }
-        });
+        this.view3d?.setModelDescriptors?.(data.database || {});
+        this.view3d.onModelsLoaded = () => {
+          if (!this.state) return;
+          const showLabels = document.getElementById('showLabels')?.checked ?? false;
+          const showRange = document.getElementById('showRange')?.checked ?? false;
+          this.sceneRegistry.sync(this.state.entities, { showLabels, showRange });
+        };
         break;
       case 'rlStatus':
         this.updateRLStatus(data.status);
@@ -193,6 +312,7 @@ class SimCombatApp {
     };
     const groupLabels = { ground: '地面单位', air: '空中单位', naval: '海上单位' };
     const entries = Object.entries(database);
+    this.equipmentDatabase = database;
 
     // 想定编辑器的单位下拉（保留分组结构）
     const unitSelect = document.getElementById('unitType');
@@ -304,6 +424,7 @@ class SimCombatApp {
     // 回放期间屏蔽实时状态，避免回放画面被服务端推送覆盖
     if (this.replayActive) return;
     this.state = state;
+    this.syncSimulationCenterLock(state.isRunning);
 
     const showLabels = document.getElementById('showLabels').checked;
     const showRange = document.getElementById('showRange').checked;
@@ -419,8 +540,8 @@ class SimCombatApp {
     const locked = !!(isRunning || isReplay);
     const configIds = [
       'btnReset', 'btnClearAll', 'btnSetArea', 'btnMoveArea', 'btnResetArea',
-      'btnDeleteArea', 'editorMode', 'unitType', 'simMode', 'btnLoad',
-      'btnSaveScenario', 'btnLoadPreset', 'btnSaveReplay', 'btnLoadReplay'
+      'btnDeleteArea', 'editorMode', 'unitType', 'scenarioTemplate', 'btnReloadTemplate', 'btnLoad',
+      'btnSaveScenario', 'btnSaveReplay', 'btnLoadReplay', 'btnApplyTerrain'
     ];
     for (const id of configIds) {
       const el = document.getElementById(id);
@@ -476,6 +597,9 @@ class SimCombatApp {
     requestAnimationFrame(() => {
       this.map2d?.map?.invalidateSize?.();
       this.view3d?.resize?.();
+      if (this.state?.isRunning && (mode === 'split' || mode === '3d')) {
+        this.fitSimulationView();
+      }
     });
   }
 
@@ -643,20 +767,111 @@ class SimCombatApp {
     });
   }
 
+  /**
+   * 安装默认坐标基准与默认作战区域。
+   * 空白想定也具备可用坐标系，用户可以从零开始直接部署单位。
+   */
+  installDefaultCoordinateFrame(bounds) {
+    const CM = window.CoordinateMath;
+    const defaultBounds = [[39.4, 115.9], [40.4, 116.9]];
+    const target = bounds || CM?.DEFAULT_BOUNDS || defaultBounds;
+    if (!this.map2d || !CM) return false;
+
+    if (!this.map2d.setExerciseArea(target)) {
+      this.map2d.exerciseBounds = target;
+      this.map2d.coordTransform = CM.createTransform(target);
+      this.exerciseAreaSet = !!this.map2d.coordTransform;
+      return this.exerciseAreaSet;
+    }
+
+    this.exerciseAreaSet = true;
+    return true;
+  }
+
+  /**
+   * 确保存在可用的坐标基准，修复历史状态不同步。
+   */
+  ensureCoordinateFrame() {
+    if (!this.map2d) return false;
+    if (this.map2d.coordTransform) {
+      this.exerciseAreaSet = true;
+      return true;
+    }
+
+    const CM = window.CoordinateMath;
+    if (!CM) return false;
+
+    const defaultBounds = [[39.4, 115.9], [40.4, 116.9]];
+    const candidate = this.map2d.exerciseBounds || CM.DEFAULT_BOUNDS || defaultBounds;
+    const bounds = CM.resolveBounds ? CM.resolveBounds(candidate) : candidate;
+    const transform = CM.createTransform(bounds) || CM.createTransform(defaultBounds);
+    if (!transform) return this.installDefaultCoordinateFrame(defaultBounds);
+
+    this.map2d.exerciseBounds = bounds;
+    this.map2d.coordTransform = transform;
+    this.exerciseAreaSet = true;
+    if (!this.map2d.exerciseArea) this.map2d.setExerciseArea(bounds);
+    return true;
+  }
+
+  /**
+   * 切换想定模板。模板只是初始化策略，不再区分仿真模式。
+   */
+  applyScenarioTemplate(template) {
+    this.scenarioTemplate = template;
+    this.simMode = template;
+
+    this.attackAnimations?.clearAll?.();
+    if (this.replayActive) this.stopReplay();
+    this.send({ cmd: 'clearAllEntities' });
+    this.installDefaultCoordinateFrame();
+    const terrainPreset = TEMPLATE_TERRAIN[template] || 'mixed';
+    const terrainSelect = document.getElementById('terrainPreset');
+    if (terrainSelect) terrainSelect.value = terrainPreset;
+    this.send({ cmd: 'setTerrainPreset', preset: terrainPreset });
+    if (template !== 'airduel') this.airDuel?.cancelPick?.();
+
+    const modeHint = document.getElementById('modeHint');
+    if (PRESET_TEMPLATE_IDS.has(template)) {
+      const name = SCENARIO_TEMPLATE_NAMES[template] || template;
+      if (modeHint) {
+        modeHint.innerHTML = `💡 ${name}：已加载预设兵力，可直接编辑或开始推演`;
+        modeHint.style.borderLeftColor = '#8B949E';
+      }
+      this.loadPresetScenario(template);
+    } else if (template === 'airduel') {
+      if (modeHint) {
+        modeHint.innerHTML = '💡 空战对决：已进入红方起飞点点选；部署普通对象请回「想定」页';
+        modeHint.style.borderLeftColor = '#8B949E';
+      }
+      document.querySelector('[data-tab="air"]')?.click();
+      this.airDuel?.reset?.();
+      this.airDuel?.togglePick?.('red');
+      this.addLog('已切换为「空战对决」想定，请点击地图确定红方起飞点', 'success');
+    } else {
+      if (modeHint) {
+        modeHint.innerHTML = '💡 空白想定：画布已清空，选「部署对象」后即可添加；区域可后续调整';
+        modeHint.style.borderLeftColor = '#8B949E';
+      }
+      this.addLog('已切换为「空白想定」，可从零部署', 'success');
+    }
+
+    this.updateControlsByState(false, false);
+  }
+
   bindEvents() {
     // 左侧模块化标签页
     this.initSidebarTabs();
 
     // 控制按钮 - 添加模式检查
     document.getElementById('btnStart').addEventListener('click', () => {
-      // 演习模式下检查是否已划定区域
-      if (this.simMode === 'exercise' && !this.exerciseAreaSet) {
-        this.addLog('⚠️ 演习模式：请先在地图上划定演习区域', 'warning');
+      // 统一坐标基准校验，不再区分演习/实战模式
+      if (!this.ensureCoordinateFrame()) {
+        this.addLog('⚠️ 坐标基准异常，请重新划定作战区域', 'warning');
         return;
       }
-      // 演习模式下检查是否有单位
-      if (this.simMode === 'exercise' && (!this.state?.entities || this.state.entities.length === 0)) {
-        this.addLog('⚠️ 演习模式：请先配置想定（添加单位）', 'warning');
+      if (!this.state?.entities || this.state.entities.length === 0) {
+        this.addLog('⚠️ 请先添加至少一个作战对象', 'warning');
         return;
       }
       this.send({ cmd: this.state?.isRunning ? 'stop' : 'start' });
@@ -682,6 +897,7 @@ class SimCombatApp {
 
     // 演习区域设置按钮
     document.getElementById('btnSetArea')?.addEventListener('click', () => {
+      this.airDuel?.cancelPick?.();
       this.startAreaSelection();
     });
 
@@ -774,37 +990,49 @@ class SimCombatApp {
     });
     document.getElementById('showTerrain')?.addEventListener('change', (e) => {
       this.map2d.showTerrainOverlay(e.target.checked);
+      this.view3d?.setTerrainVisible?.(e.target.checked);
     });
 
-    // 底图切换
-    document.getElementById('baseMapType')?.addEventListener('change', (e) => {
+    // 底图切换：默认空白平面；关闭在线地图后仍可在空白/离线网格间切换
+    const baseMapSelect = document.getElementById('baseMapType');
+    const allowOnline = document.getElementById('allowOnlineMaps');
+    const syncMapUI = () => {
+      const allowed = !!allowOnline?.checked;
+      const status = document.getElementById('offlineStatus');
+      if (status) {
+        status.textContent = allowed ? '已启用 · 可选择在线底图' : '已关闭 · 空白平面';
+        status.style.color = '#8B949E';
+      }
+      const cacheControls = document.getElementById('cacheControls');
+      if (cacheControls) cacheControls.style.display = allowed ? 'flex' : 'none';
+      baseMapSelect?.querySelectorAll('option[value="standard"],option[value="satellite"],option[value="terrain"]')
+        .forEach(option => { option.disabled = !allowed; });
+    };
+
+    baseMapSelect?.addEventListener('change', (e) => {
+      if (!allowOnline?.checked && !['blank', 'offline'].includes(e.target.value)) {
+        e.target.value = 'blank';
+        this.addLog('在线地图API未启用，已使用空白平面底图', 'warning');
+      }
       this.map2d.switchBaseLayer(e.target.value);
-      // 更新离线模式状态显示
-      const isOffline = e.target.value === 'offline';
-      const offlineStatus = document.getElementById('offlineStatus');
-      if (offlineStatus) {
-        offlineStatus.textContent = isOffline ? '离线模式' : '在线模式';
-        offlineStatus.style.color = isOffline ? '#58a6ff' : '#6e7681';
-      }
-      // 显示/隐藏缓存控制按钮
-      const cacheControls = document.getElementById('cacheControls');
-      if (cacheControls) {
-        cacheControls.style.display = isOffline ? 'flex' : 'none';
-      }
+      syncMapUI();
     });
 
-    // 离线模式切换
-    document.getElementById('offlineMode')?.addEventListener('change', (e) => {
-      const enabled = e.target.checked;
-      this.map2d.setOfflineMode(enabled);
-      document.getElementById('offlineStatus').textContent = enabled ? '离线模式' : '在线模式';
-      document.getElementById('offlineStatus').style.color = enabled ? '#58a6ff' : '#6e7681';
-      // 显示/隐藏缓存控制按钮
-      const cacheControls = document.getElementById('cacheControls');
-      if (cacheControls) {
-        cacheControls.style.display = enabled ? 'flex' : 'none';
+    allowOnline?.addEventListener('change', () => {
+      if (!allowOnline.checked && baseMapSelect && !['blank', 'offline'].includes(baseMapSelect.value)) {
+        baseMapSelect.value = 'blank';
+        this.map2d.switchBaseLayer('blank');
       }
-      this.addLog(enabled ? '已切换到离线地图模式' : '已切换到在线地图模式', 'info');
+      syncMapUI();
+      this.addLog(allowOnline.checked ? '已允许在线地图API' : '已关闭在线地图API，使用空白平面底图', 'info');
+    });
+    syncMapUI();
+
+    // 地形预设
+    document.getElementById('btnApplyTerrain')?.addEventListener('click', () => {
+      const preset = document.getElementById('terrainPreset')?.value || 'mixed';
+      this.send({ cmd: 'setTerrainPreset', preset });
+      this.addLog(`正在生成地形预设: ${preset}`, 'info');
     });
 
     // 缓存当前区域
@@ -864,6 +1092,27 @@ class SimCombatApp {
     });
   }
 
+  /**
+   * 3D 视图地面点击：复用 2D 地图的部署/点选逻辑
+   */
+  handleWorldClick(worldPos) {
+    if (!worldPos || !this.ensureCoordinateFrame()) return;
+    const geo = this.map2d.simToGeo(worldPos.x, worldPos.y);
+    const latlng = { lat: geo.lat, lng: geo.lng };
+
+    if (this.airDuel?.isPicking()) {
+      this.airDuel.handleMapClick({ latlng });
+      return;
+    }
+
+    if (this.editorMode === 'addRed' || this.editorMode === 'addBlue') {
+      const side = this.editorMode === 'addRed' ? 'red' : 'blue';
+      this.addEntityAt(side, this.selectedUnitType, latlng);
+    } else if (this.editorMode === 'remove') {
+      this.removeNearestEntity(latlng);
+    }
+  }
+
   onEntityClick(entity) {
     this.selectedEntity = entity;
 
@@ -898,6 +1147,13 @@ class SimCombatApp {
     }
     this.map2d?.clear();
     this.view3d?.clearEffects?.();
+
+    // 清理推演中残留的视角跟随：否则回放时 3D 相机仍被逐帧覆盖，表现为无法缩放
+    this.followSide = null;
+    this.view3d?.resetCamera?.();
+    this.map2d?.setCenterLock?.(false);
+    this._centerLockApplied = false;
+    this.syncViewButtons();
 
     // 重置统计（交战计数、伤害曲线、已处理事件），保证重复播放口径一致
     if (this.statsPanel) this.statsPanel.reset();
@@ -942,21 +1198,34 @@ class SimCombatApp {
   }
 
   /**
-   * 回放开始时把 2D 视野定位到战场范围（只做一次，避免每帧跳动）
+   * 将 2D/3D 画布同时缩放到完整显示仿真区域边界
+   */
+  fitSimulationView() {
+    if (this.followSide) return;
+    this.map2d?.fitExerciseArea?.();
+    this.view3d?.fitAreaBounds?.();
+  }
+
+  /**
+   * 回放开始时把 2D/3D 视野定位到战场范围（只做一次，避免每帧跳动）
    */
   fitReplayBounds(entities) {
     if (!entities || entities.length === 0) return;
-    if (!this.map2d?.map || typeof L === 'undefined') return;
+    const valid = entities.filter(e => Number.isFinite(e.x) && Number.isFinite(e.y));
+    if (valid.length === 0) return;
 
-    const points = entities
-      .filter(e => Number.isFinite(e.x) && Number.isFinite(e.y))
-      .map(e => {
+    if (this.map2d?.map && typeof L !== 'undefined') {
+      const points = valid.map(e => {
         const g = this.map2d.simToGeo(e.x, e.y);
         return [g.lat, g.lng];
       });
-    if (points.length === 0) return;
+      this.map2d.map.fitBounds(L.latLngBounds(points).pad(0.4), { animate: false });
+    }
 
-    this.map2d.map.fitBounds(L.latLngBounds(points).pad(0.4), { animate: false });
+    // 3D 也缩放到回放初始实体范围，避免相机停留在旧视角的角落
+    const ext = this.sideExtent(valid);
+    const dist = Math.max(1600, Math.min(9000, ext.spread * 2.2 + 1500));
+    this.view3d?.focusOnPosition?.(ext.cx, ext.cy, ext.cz, dist);
   }
 
   /**
@@ -990,6 +1259,11 @@ class SimCombatApp {
     }
     this.map2d?.clearDuelVisuals?.();
     this.view3d?.clearEffects?.();
+
+    // 回放结束：退出跟随，恢复 3D 相机自由缩放，便于查看最终结果
+    this.followSide = null;
+    this.view3d?.setFollowSide?.(null);
+    this.syncViewButtons();
   }
 
   /**
@@ -1287,7 +1561,7 @@ class SimCombatApp {
 
         <!-- 实时作战状态 -->
         <div style="margin-bottom:12px; padding:8px; background:#0d1117; border-radius:4px;">
-          <div style="color:#f0883e; font-weight:bold; margin-bottom:6px;">⚔️ 当前动作</div>
+          <div style="color:#8B949E; font-weight:bold; margin-bottom:6px;">⚔️ 当前动作</div>
           <div style="display:grid; grid-template-columns:auto 1fr; gap:4px 8px;">
             <span style="color:#888;">状态:</span>
             <span style="color:${entity.status === 'attacking' ? '#ff6b6b' : entity.status === 'moving' ? '#4dabf7' : '#51cf66'};">${statusText}</span>
@@ -1312,7 +1586,7 @@ class SimCombatApp {
           <div style="color:#58a6ff; font-weight:bold; margin-bottom:6px;">✈️ 空战状态</div>
           <div style="display:grid; grid-template-columns:auto 1fr; gap:4px 8px;">
             <span style="color:#888;">当前机动:</span>
-            <span style="color:#f0883e;">${party.maneuverLabel || '机动中'}${party.alive === false ? '（已击落）' : ''}</span>
+            <span style="color:#8B949E;">${party.maneuverLabel || '机动中'}${party.alive === false ? '（已击落）' : ''}</span>
             <span style="color:#888;">空空导弹:</span><span>${party.missiles ?? '-'} 枚</span>
             <span style="color:#888;">干扰弹:</span><span>${party.flares ?? '-'} 枚</span>
             <span style="color:#888;">俯仰/滚转:</span>
@@ -1748,19 +2022,11 @@ class SimCombatApp {
    * 应用默认地图设置
    */
   applyDefaultMapSettings() {
-    // 获取默认底图类型
+    const allowOnline = document.getElementById('allowOnlineMaps')?.checked;
     const baseMapSelect = document.getElementById('baseMapType');
-    if (baseMapSelect && baseMapSelect.value) {
-      console.log(`[初始化] 应用默认底图: ${baseMapSelect.value}`);
-      this.map2d.switchBaseLayer(baseMapSelect.value);
-    }
-
-    // 获取离线模式开关状态
-    const offlineModeCheckbox = document.getElementById('offlineMode');
-    if (offlineModeCheckbox && offlineModeCheckbox.checked) {
-      console.log('[初始化] 应用默认离线模式');
-      this.map2d.setOfflineMode(true);
-    }
+    const type = allowOnline && baseMapSelect?.value ? baseMapSelect.value : 'blank';
+    console.log(`[初始化] 应用默认底图: ${type}`);
+    this.map2d.switchBaseLayer(type);
   }
 
   refreshReplayList() {
@@ -1788,7 +2054,7 @@ class SimCombatApp {
       const winnerText = replay.winner ?
         (replay.winner === 'red' ? '🔴' : replay.winner === 'blue' ? '🔵' : '⚪') : '';
       option.textContent = `${shortName} ${winnerText}`;
-      option.title = `${replay.name} (${replay.frameCount}帧)`; // 悬停提示
+      option.title = replay.savedAt ? `${replay.name}\n保存于 ${new Date(replay.savedAt).toLocaleString()}` : replay.name;
       select.appendChild(option);
     });
 
@@ -1820,48 +2086,28 @@ class SimCombatApp {
     // 从HTML元素读取默认单位类型
     const unitTypeSelect = document.getElementById('unitType');
     this.selectedUnitType = unitTypeSelect?.value || 'infantry'; // 默认与HTML第一个选项一致
-    // 从DOM元素读取当前选择的模式，不要硬编码覆盖
-    const simModeSelect = document.getElementById('simMode');
-    this.simMode = simModeSelect?.value || 'exercise';
-    this.exerciseAreaSet = this.simMode === 'combat'; // 实战模式默认已设置区域
+    // 想定模板（取代原演习/实战双模式）
+    const templateSelect = document.getElementById('scenarioTemplate');
+    this.scenarioTemplate = templateSelect?.value || 'blank';
+    this.simMode = this.scenarioTemplate;
 
     const modeSelect = document.getElementById('editorMode');
     const unitSelector = document.getElementById('unitSelector');
-    // 注意：unitTypeSelect 和 simModeSelect 已在上方声明
     const hint = document.getElementById('editorHint');
     const modeHint = document.getElementById('modeHint');
 
-    // 推演模式切换
-    if (simModeSelect) {
-      simModeSelect.addEventListener('change', (e) => {
-        this.simMode = e.target.value;
-        // 先清除所有攻击动画
-        if (this.attackAnimations) {
-          this.attackAnimations.clearAll();
-        }
-        if (this.simMode === 'exercise') {
-          modeHint.innerHTML = '💡 演习模式：请先划定演习区域，配置兵力后再开始推演';
-          modeHint.style.borderLeftColor = '#f0883e';
-          // 演习模式下清空默认单位并隐藏演习区域
-          this.send({ cmd: 'clearAllEntities' });
-          this.exerciseAreaSet = false;
-          this.map2d.clearExerciseArea();
-        } else {
-          modeHint.innerHTML = '💡 实战模式：可直接部署兵力，系统已加载预设对抗态势';
-          modeHint.style.borderLeftColor = '#238636';
-          // 实战模式下加载默认想定并显示默认演习区域
-          this.send({ cmd: 'reset' });
-          this.exerciseAreaSet = true;
-          this.map2d.setExerciseArea([[39.4, 115.9], [40.4, 116.9]]);
-          // 实战模式下加载预设想定
-          this.loadPresetScenario('skirmish');
-        }
+    if (templateSelect) {
+      templateSelect.addEventListener('change', (e) => {
+        this.applyScenarioTemplate(e.target.value);
+      });
+      document.getElementById('btnReloadTemplate')?.addEventListener('click', () => {
+        this.applyScenarioTemplate(templateSelect.value);
       });
 
-      // 初始化时根据当前模式设置状态
-      if (this.simMode === 'combat') {
-        modeHint.innerHTML = '💡 实战模式：可直接部署兵力，系统已加载预设对抗态势';
-        modeHint.style.borderLeftColor = '#238636';
+      // 初始化提示：空白想定默认可从零部署
+      if (modeHint) {
+        modeHint.innerHTML = '💡 空白想定：选「部署对象」后可直接添加，也可先划定作战区域';
+        modeHint.style.borderLeftColor = '#8B949E';
       }
     }
 
@@ -1869,6 +2115,7 @@ class SimCombatApp {
     if (modeSelect) {
       modeSelect.addEventListener('change', (e) => {
         this.editorMode = e.target.value;
+        this.airDuel?.cancelPick?.();
         const isAddMode = this.editorMode === 'addRed' || this.editorMode === 'addBlue';
         if (unitSelector) unitSelector.style.display = isAddMode ? 'block' : 'none';
 
@@ -1956,14 +2203,6 @@ class SimCombatApp {
       this.exportLogs();
     });
 
-    document.getElementById('btnLoadPreset')?.addEventListener('click', () => {
-      const preset = document.getElementById('presetScenario')?.value;
-      if (preset) {
-        this.loadPresetScenario(preset);
-      } else {
-        alert('请先选择一个预设想定');
-      }
-    });
   }
 
   // 加载预设想定
@@ -2064,6 +2303,8 @@ class SimCombatApp {
     if (scenario) {
       this.send({ cmd: 'loadScenario', scenario });
       this.addLog(`已加载预设想定: ${scenario.name}`, 'success');
+    } else {
+      this.addLog(`⚠️ 未知预设想定: ${presetType}`, 'warning');
     }
   }
 
@@ -2073,6 +2314,14 @@ class SimCombatApp {
     const simPos = this.map2d.geoToSim(latlng.lat, latlng.lng);
     const clampedX = simPos.x;
     const clampedY = simPos.y;
+
+    const category = this.equipmentDatabase?.[equipmentType]?.type;
+    const terrainType = this.map2d.getTerrainTypeAtSim(clampedX, clampedY);
+    const isWater = terrainType === 4;
+    if (category !== 'air' && isWater !== (category === 'naval')) {
+      this.addLog(`⚠️ ${equipmentType} 不能部署在当前地形（水域仅允许海上单位）`, 'warning');
+      return;
+    }
 
     const id = `e${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
 
@@ -2450,7 +2699,7 @@ class SimCombatApp {
     this.selectedEntity = null;
     this._unitPickerSig = '';
     this.followSide = null;
-    this.view3d?.setFollowSide?.(null);
+    this.view3d?.resetCamera?.();
     this.syncViewButtons();
 
     const sel = document.getElementById('unitSelect');
@@ -2538,6 +2787,10 @@ class SimCombatApp {
       return;
     }
 
+    // 跟随阵营时临时解除区域中心锁定，否则 2D 视角无法跟随
+    this.map2d?.setCenterLock?.(false);
+    this._centerLockApplied = false;
+
     const ext = this.sideExtent(list);
     this.jumpToSimArea(ext, list.length);
 
@@ -2563,12 +2816,29 @@ class SimCombatApp {
   clearFollowSide() {
     this.followSide = null;
     this.view3d?.setFollowSide?.(null);
+    if (this.state?.isRunning) {
+      this.map2d?.setCenterLock?.(true);
+      this._centerLockApplied = true;
+      this.fitSimulationView();
+    }
     this.syncViewButtons();
+  }
+
+  /** 推演开始后锁定作战区域中心，结束后恢复自由视角 */
+  syncSimulationCenterLock(isRunning) {
+    if (isRunning && !this._centerLockApplied && !this.followSide) {
+      this.map2d?.setCenterLock?.(true);
+      this.fitSimulationView();
+      this._centerLockApplied = true;
+    } else if (!isRunning && this._centerLockApplied) {
+      this.map2d?.setCenterLock?.(false);
+      this._centerLockApplied = false;
+    }
   }
 
   /** 跟随状态下，2D 地图中心随目标阵营移动 */
   updateFollowView(entities) {
-    if (!this.followSide || !this.map2d?.map) return;
+    if (!this.followSide || !this.map2d?.map || this.map2d.centerLocked) return;
     const list = entities.filter(e => e.side === this.followSide && (e.hp ?? 1) > 0);
     if (list.length === 0) return;
     const ext = this.sideExtent(list);
@@ -2648,9 +2918,9 @@ class SimCombatApp {
 
       // 创建临时矩形
       tempRect = L.rectangle([startPoint, startPoint], {
-        color: '#e94560',
+        color: '#8B949E',
         weight: 2,
-        fillColor: '#e94560',
+        fillColor: '#8B949E',
         fillOpacity: 0.1,
         dashArray: '5, 5'
       }).addTo(this.map2d.map);

@@ -7,6 +7,7 @@ class ModelLibrary {
     this.basePath = basePath;
     this.models = new Map();
     this.loading = new Map();
+    this.byUrl = new Map();
   }
 
   getLoader() {
@@ -17,6 +18,11 @@ class ModelLibrary {
 
   async load(key, url) {
     if (this.models.has(key)) return this.models.get(key);
+    if (this.byUrl.has(url)) {
+      const model = await this.byUrl.get(url);
+      this.models.set(key, model);
+      return model;
+    }
     if (this.loading.has(key)) return this.loading.get(key);
 
     const loader = this.getLoader();
@@ -44,6 +50,7 @@ class ModelLibrary {
     });
 
     this.loading.set(key, promise);
+    this.byUrl.set(url, promise);
     const model = await promise;
     this.loading.delete(key);
     return model;

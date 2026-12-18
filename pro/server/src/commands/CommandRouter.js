@@ -13,13 +13,13 @@ const KNOWN_COMMANDS = new Set([
   'setLearningEnabled', 'getLearningReport', 'getEntityDetails',
   'setEntityPath', 'setEntityAI',
   'saveReplay', 'listReplays', 'loadReplay', 'deleteReplay', 'replay',
-  'getTerrain', 'reset', 'loadSampleScenario', 'clearAllEntities'
+  'getTerrain', 'setTerrainPreset', 'reset', 'loadSampleScenario', 'clearAllEntities'
 ]);
 
 // 推演运行中禁止的编辑/破坏性命令
 const EDITING_COMMANDS = new Set([
   'init', 'loadScenario', 'createEntity', 'removeEntity', 'moveEntity',
-  'setEntityPath', 'setEntityAI', 'reset', 'loadSampleScenario',
+  'setEntityPath', 'setEntityAI', 'setTerrainPreset', 'reset', 'loadSampleScenario',
   'clearAllEntities', 'startDuel', 'stopDuel'
 ]);
 
@@ -86,6 +86,11 @@ function validateCommand(data, sim) {
       if (!Number.isInteger(episodes) || episodes < 1 || episodes > 10000) {
         return fail('训练回合数必须在 1 到 10000 之间');
       }
+      break;
+    }
+    case 'setTerrainPreset': {
+      const allowed = ['mixed', 'plain', 'mountain', 'urban', 'desert'];
+      if (!allowed.includes(data.preset)) return fail('未知地形预设');
       break;
     }
     default:

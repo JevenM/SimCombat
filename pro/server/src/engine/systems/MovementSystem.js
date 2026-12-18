@@ -54,11 +54,71 @@ class MovementSystem {
     }
   }
 
+  /** 沿直线按栅格步长采样，判断是否存在地形障碍（建筑/水域） */
+  hasClearLine(x1, y1, x2, y2, mobility) {
+    const step = this.terrain.resolution * 0.5;
+    const dist = Math.hypot(x2 - x1, y2 - y1);
+    const steps = Math.max(1, Math.ceil(dist / step));
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      const px = x1 + (x2 - x1) * t;
+      const py = y1 + (y2 - y1) * t;
+      if (!this.terrain.isPassableFor(px, py, mobility)) return false;
+    }
+    return true;
+  }
+
   moveEntity(entity, dt) {
     if (!entity.moveTarget && !entity.vx && !entity.vy) return;
 
-    // 如果有移动目标，计算速度向量
     if (entity.moveTarget) {
+      // 目标发生变化时清除旧路径，避免沿过期路径行走
+      if (entity.path && entity.pathTarget &&
+          (Math.abs(entity.pathTarget.x - entity.moveTarget.x) > 1 ||
+           Math.abs(entity.pathTarget.y - entity.moveTarget.y) > 1)) {
+        entity.path = null;
+        entity.pathIndex = 0;
+      }
+
+      const mobility = entity.mobilityType || 'wheeled';
+
+      // 无路径且直线路径被地形阻挡时，用 A* 生成绕行路径（建筑/水域避障）
+      if (!entity.path && mobility !== 'flight' &&
+          !this.hasClearLine(entity.x, entity.y, entity.moveTarget.x, entity.moveTarget.y, mobility)) {
+        const path = this.terrain.findPath(
+          entity.x, entity.y, entity.moveTarget.x, entity.moveTarget.y, mobility
+        );
+        if (path && path.length > 1) {
+          entity.path = path;
+          entity.pathIndex = 1; // 第 0 个是当前位置
+          entity.pathTarget = { ...entity.moveTarget };
+        }
+      }
+
+      // 路径跟随：推进到下一个航点
+      if (entity.path && entity.path.length > 1) {
+        let nextWaypoint = entity.path[entity.pathIndex] || entity.path[entity.path.length - 1];
+        let wpdist = Math.hypot(nextWaypoint.x - entity.x, nextWaypoint.y - entity.y);
+        while (wpdist < 20 && entity.pathIndex < entity.path.length - 1) {
+          entity.pathIndex++;
+          nextWaypoint = entity.path[entity.pathIndex];
+          wpdist = Math.hypot(nextWaypoint.x - entity.x, nextWaypoint.y - entity.y);
+        }
+        if (entity.pathIndex >= entity.path.length - 1 && wpdist < 20) {
+          // 抵达终点
+          entity.path = null;
+          entity.pathIndex = 0;
+          entity.pathTarget = null;
+          entity.moveTarget = null;
+          entity.vx = 0;
+          entity.vy = 0;
+          entity.status = 'idle';
+          return;
+        }
+        entity.moveTarget = { x: nextWaypoint.x, y: nextWaypoint.y };
+      }
+
+      // 基于当前（可能是路径点的）目标计算速度向量
       const dx = entity.moveTarget.x - entity.x;
       const dy = entity.moveTarget.y - entity.y;
       const dist = Math.hypot(dx, dy);
@@ -70,38 +130,9 @@ class MovementSystem {
         return;
       }
 
-      // 路径跟随（如果有预计算路径）
-      if (entity.path && entity.path.length > 0) {
-        const nextWaypoint = entity.path[entity.pathIndex || 0];
-        if (nextWaypoint) {
-          const wpdist = Math.hypot(nextWaypoint.x - entity.x, nextWaypoint.y - entity.y);
-          if (wpdist < 20) {
-            // 到达路径点，转向下一个
-            entity.pathIndex = (entity.pathIndex || 0) + 1;
-            if (entity.pathIndex >= entity.path.length) {
-              // 路径完成
-              entity.path = null;
-              entity.pathIndex = 0;
-              entity.moveTarget = null;
-              entity.status = 'idle';
-            } else {
-              entity.moveTarget = entity.path[entity.pathIndex];
-            }
-          } else {
-            entity.moveTarget = nextWaypoint;
-          }
-        }
-      } else if (entity.path && entity.path.length > 0) {
-        const nextWaypoint = entity.path[0];
-        const wpdist = Math.hypot(nextWaypoint.x - entity.x, nextWaypoint.y - entity.y);
-        if (wpdist < 10) {
-          entity.path.shift();
-        }
-      }
-
       // 计算最大速度 (km/h 转换为 m/s，假设 dt=1s)
       const terrainMod = this.terrain.getMovementSpeedModifier(
-        entity.x, entity.y, entity.mobilityType
+        entity.x, entity.y, mobility
       );
       // 注意: entity.speed 是 km/h，需要转换为 m/s，然后乘以 dt(秒)
       const maxSpeed = ((entity.speed || 10) * 1000 / 3600) * terrainMod; // 转换为 m/s
@@ -127,23 +158,21 @@ class MovementSystem {
     const newX = entity.x + actualVx;
     const newY = entity.y + actualVy;
 
-    // 空中单位不受地形通行性阻挡
-    const passable = isAirEntity(entity) ||
-      this.terrain.getTerrainParams(newX, newY).pass > 0;
+    // 按机动类型检查地形通行：空中任意，舰艇仅水域，地面单位不能入水
+    const mobility = entity.mobilityType || 'wheeled';
+    const passable = this.terrain.isPassableFor(newX, newY, mobility);
 
     if (passable) {
       entity.x = newX;
       entity.y = newY;
     } else {
-      // 不可通行，尝试滑动
-      const horizPass = this.terrain.getTerrainParams(newX, entity.y).pass;
-      const vertPass = this.terrain.getTerrainParams(entity.x, newY).pass;
+      const horizPass = this.terrain.isPassableFor(newX, entity.y, mobility);
+      const vertPass = this.terrain.isPassableFor(entity.x, newY, mobility);
 
-      if (horizPass > 0) entity.x = newX;
-      if (vertPass > 0) entity.y = newY;
+      if (horizPass) entity.x = newX;
+      if (vertPass) entity.y = newY;
 
-      // 如果都不可通行，停止
-      if (horizPass <= 0 && vertPass <= 0) {
+      if (!horizPass && !vertPass) {
         entity.vx = 0;
         entity.vy = 0;
       }

@@ -15,6 +15,7 @@
   const DEFAULT_LAT_RANGE = 0.09;
   const DEFAULT_LNG_RANGE = 0.11;
   const MIN_AREA_SPAN = 0.0001;
+  const DEFAULT_BOUNDS = [[39.4, 115.9], [40.4, 116.9]];
 
   function clamp(value, min, max) {
     return Math.max(min, Math.min(max, value));
@@ -43,6 +44,10 @@
     const latSpan = normalized[1][0] - normalized[0][0];
     const lngSpan = normalized[1][1] - normalized[0][1];
     return latSpan >= minSpan && lngSpan >= minSpan;
+  }
+
+  function resolveBounds(bounds) {
+    return isAreaValid(bounds) ? normalizeBounds(bounds) : DEFAULT_BOUNDS;
   }
 
   function createTransform(bounds) {
@@ -100,9 +105,11 @@
     DEFAULT_LAT_RANGE,
     DEFAULT_LNG_RANGE,
     MIN_AREA_SPAN,
+    DEFAULT_BOUNDS,
     clamp,
     normalizeBounds,
     isAreaValid,
+    resolveBounds,
     createTransform,
     geoToSim,
     simToGeo

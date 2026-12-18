@@ -1,4 +1,16 @@
 /**
+ * 按明暗系数调整十六进制颜色，用于叠加高程起伏
+ */
+function shadeColor(hex, factor) {
+  if (typeof hex !== 'string' || !hex.startsWith('#')) return hex;
+  const num = parseInt(hex.slice(1), 16);
+  const r = Math.min(255, Math.round(((num >> 16) & 255) * factor));
+  const g = Math.min(255, Math.round(((num >> 8) & 255) * factor));
+  const b = Math.min(255, Math.round((num & 255) * factor));
+  return `rgb(${r},${g},${b})`;
+}
+
+/**
  * Map2D - Leaflet 2D地图视图
  */
 class Map2D {
@@ -60,7 +72,26 @@ class Map2D {
       maxZoom: 17
     });
 
-    // 离线地图图层 (简单的纯色背景)
+    // 空白平面底图：纯色、无网格/坐标/缓存瓦片，叠加地形后地形一目了然
+    const blankLayer = L.gridLayer({
+      attribution: '空白平面',
+      maxZoom: 18,
+      tileSize: 256
+    });
+    blankLayer.createTile = function(coords, done) {
+      const tile = document.createElement('canvas');
+      const tileSize = this.getTileSize();
+      tile.setAttribute('width', tileSize.x);
+      tile.setAttribute('height', tileSize.y);
+      const ctx = tile.getContext('2d');
+      ctx.fillStyle = '#161b22';
+      ctx.fillRect(0, 0, tileSize.x, tileSize.y);
+      if (done) done(null, tile);
+      return tile;
+    };
+    this.baseLayers.blank = blankLayer;
+
+    // 离线地图图层 (带缓存瓦片，放大后可能显示已缓存的在线地图内容)
     const offlineLayer = L.gridLayer({
       attribution: '离线模式',
       maxZoom: 18,
@@ -126,12 +157,12 @@ class Map2D {
         if (this._tileErrorCount === 6 && !this.offlineMode) {
           console.warn('[Map2D] 在线瓦片加载失败，自动切换到离线底图');
           this.setOfflineMode(true);
-          const box = document.getElementById('offlineMode');
-          if (box) box.checked = true;
+          const box = document.getElementById('allowOnlineMaps');
+          if (box) box.checked = false;
           const status = document.getElementById('offlineStatus');
           if (status) {
             status.textContent = '离线模式（瓦片加载失败）';
-            status.style.color = '#58a6ff';
+            status.style.color = '#8B949E';
           }
         }
       });
@@ -140,14 +171,17 @@ class Map2D {
     // 初始化本地缓存
     this.initOfflineCache();
 
-    // 默认使用标准地图
-    this.baseLayer = this.baseLayers.standard;
+    // 默认使用空白平面，避免放大后出现道路/建筑等杂乱瓦片，也不请求在线资源
+    this.offlineMode = false;
+    this.baseLayer = this.baseLayers.blank;
     this.baseLayer.addTo(this.map);
 
     // 演习区域管理
     this.exerciseArea = null; // 当前演习区域
     this.exerciseBounds = null; // 演习区域边界
     this.coordTransform = null; // 坐标转换参数
+    this.centerLocked = false; // 推演中锁定演习区域中心
+    this._recentering = false;
 
     // 点击事件
     this.map.on('click', (e) => {
@@ -226,7 +260,7 @@ class Map2D {
       this.map.removeLayer(this.terrainOverlay);
     }
 
-    const { terrainType, cols, rows, width, height } = this.terrainData;
+    const { terrainType, elevation, cols, rows, width, height } = this.terrainData;
 
     if (!terrainType || !cols || !rows) {
       console.warn('地形数据不完整，无法显示地形');
@@ -239,14 +273,14 @@ class Map2D {
       1: '#228B22', // 森林 - 深绿
       2: '#808080', // 城市 - 灰色
       3: '#8B4513', // 山地 - 棕色
-      4: '#4169E1', // 水域 - 蓝色
+      4: '#4A5568', // 水域 - 中性灰蓝
       5: '#F4E4C1', // 沙漠 - 沙色
       6: '#556B2F'  // 沼泽 - 暗绿
     };
 
-    // 创建Canvas图层
+    // 创建Canvas图层：提高不透明度，配色更直观
     this.terrainOverlay = L.gridLayer({
-      opacity: 0.5,
+      opacity: 0.72,
       attribution: '地形叠加'
     });
 
@@ -263,38 +297,47 @@ class Map2D {
       // 根据是否有演习区域选择不同的绘制方式
       if (this.coordTransform) {
         // 有演习区域，使用坐标转换
-        this.drawTerrainWithTransform(ctx, tileSize, coords, tileBounds, terrainType, cols, rows, width, height, terrainColors);
+        this.drawTerrainWithTransform(ctx, tileSize, coords, tileBounds, terrainType, elevation, cols, rows, width, height, terrainColors);
       } else {
         // 无演习区域，使用简化绘制（基于经纬度比例）
-        this.drawTerrainSimple(ctx, tileSize, coords, tileBounds, terrainType, cols, rows, terrainColors);
+        this.drawTerrainSimple(ctx, tileSize, coords, tileBounds, terrainType, elevation, cols, rows, terrainColors);
       }
 
       return tile;
     };
 
     this.terrainOverlay.addTo(this.map);
+    this.terrainOverlay.setZIndex(2); // 确保在空白底图之上
   }
 
   /**
    * 使用坐标转换绘制地形（有演习区域时）
    */
-  drawTerrainWithTransform(ctx, tileSize, coords, tileBounds, terrainType, cols, rows, width, height, terrainColors) {
+  drawTerrainWithTransform(ctx, tileSize, coords, tileBounds, terrainType, elevation, cols, rows, width, height, terrainColors) {
     const cellWidth = width / cols;
     const cellHeight = height / rows;
+    // 仿真 x 随经度增大、y 随纬度增大；瓦片西南角对应最小 x/y，东北角对应最大 x/y
+    const sw = this.geoToSim(tileBounds.south, tileBounds.west);
+    const ne = this.geoToSim(tileBounds.north, tileBounds.east);
 
-    const startCol = Math.floor((tileBounds.west - this.coordTransform.lngMin) / cellWidth);
-    const endCol = Math.ceil((tileBounds.east - this.coordTransform.lngMin) / cellWidth);
-    const startRow = Math.floor((tileBounds.north - this.coordTransform.latMin) / cellHeight);
-    const endRow = Math.ceil((tileBounds.south - this.coordTransform.latMin) / cellHeight);
+    const startCol = Math.max(0, Math.floor(sw.x / cellWidth));
+    const endCol = Math.min(cols, Math.ceil(ne.x / cellWidth));
+    const startRow = Math.max(0, Math.floor(sw.y / cellHeight));
+    const endRow = Math.min(rows, Math.ceil(ne.y / cellHeight));
+    if (startCol >= endCol || startRow >= endRow) return;
 
-    for (let row = Math.max(0, startRow); row < Math.min(rows, endRow); row++) {
-      for (let col = Math.max(0, startCol); col < Math.min(cols, endCol); col++) {
+    const cellPxW = tileSize.x / (endCol - startCol);
+    const cellPxH = tileSize.y / (endRow - startRow);
+
+    for (let row = startRow; row < endRow; row++) {
+      for (let col = startCol; col < endCol; col++) {
         const idx = row * cols + col;
         const type = terrainType[idx];
         const color = terrainColors[type] || '#CCCCCC';
-
-        ctx.fillStyle = color;
-        ctx.fillRect(col - startCol, row - startRow, 1, 1);
+        // 高程越高越亮，形成直观的起伏明暗
+        const elev = elevation?.[idx] || 0;
+        ctx.fillStyle = shadeColor(color, 0.72 + Math.min(0.6, elev / 400));
+        ctx.fillRect((col - startCol) * cellPxW, (row - startRow) * cellPxH, cellPxW + 1, cellPxH + 1);
       }
     }
   }
@@ -302,7 +345,7 @@ class Map2D {
   /**
    * 简化地形绘制（无演习区域时）
    */
-  drawTerrainSimple(ctx, tileSize, coords, tileBounds, terrainType, cols, rows, terrainColors) {
+  drawTerrainSimple(ctx, tileSize, coords, tileBounds, terrainType, elevation, cols, rows, terrainColors) {
     // 将经纬度映射到地形网格
     const lngRange = tileBounds.east - tileBounds.west;
     const latRange = tileBounds.north - tileBounds.south;
@@ -318,9 +361,10 @@ class Map2D {
       const idx = centerRow * cols + centerCol;
       const type = terrainType[idx] || 0;
       const color = terrainColors[type] || '#CCCCCC';
+      const elev = elevation?.[idx] || 0;
 
-      // 填充半透明颜色
-      ctx.fillStyle = color + '80'; // 添加透明度
+      // 填充颜色（带高程明暗）
+      ctx.fillStyle = shadeColor(color, 0.72 + Math.min(0.6, elev / 400));
       ctx.fillRect(0, 0, tileSize.x, tileSize.y);
 
       // 绘制网格线
@@ -339,16 +383,18 @@ class Map2D {
    * 获取瓦片地理边界
    */
   getTileBounds(coords) {
-    const tileSize = 256;
     const zoom = coords.z;
-    const n = Math.PI * Math.pow(2, zoom - coords.y - 1);
-    const south = (Math.atan(Math.sinh(-n))) * 180 / Math.PI;
-    const north = (Math.atan(Math.sinh(n))) * 180 / Math.PI;
+    const scale = Math.pow(2, zoom);
+    // Web Mercator 逆变换：lat = atan(sinh(π * (1 - 2 * tileY / 2^zoom)))
+    const latOf = (tileY) => {
+      const n = Math.PI * (1 - (2 * tileY) / scale);
+      return Math.atan(Math.sinh(n)) * 180 / Math.PI;
+    };
 
-    const west = coords.x / Math.pow(2, zoom) * 360 - 180;
-    const east = (coords.x + 1) / Math.pow(2, zoom) * 360 - 180;
+    const west = coords.x / scale * 360 - 180;
+    const east = (coords.x + 1) / scale * 360 - 180;
 
-    return { west, east, north, south };
+    return { west, east, north: latOf(coords.y), south: latOf(coords.y + 1) };
   }
 
   /**
@@ -361,7 +407,7 @@ class Map2D {
     }
   }
 
-  // 清除演习区域（用于演习模式初始状态）
+  // 清除演习区域（恢复为无自定义作战区域状态）
   clearExerciseArea() {
     if (this.exerciseArea) {
       this.map.removeLayer(this.exerciseArea);
@@ -381,6 +427,11 @@ class Map2D {
 
   // 设置演习区域
   setExerciseArea(bounds) {
+    if (!bounds || typeof CoordinateMath === 'undefined' || !CoordinateMath.isAreaValid(bounds)) {
+      console.warn('[Map2D] 作战区域边界无效，已忽略');
+      return false;
+    }
+
     // 清除旧的演习区域
     if (this.exerciseArea) {
       this.map.removeLayer(this.exerciseArea);
@@ -396,9 +447,9 @@ class Map2D {
 
     // 绘制演习区域
     this.exerciseArea = L.rectangle(bounds, {
-      color: '#e94560',
+      color: '#8B949E',
       weight: 3,
-      fillColor: '#e94560',
+      fillColor: '#8B949E',
       fillOpacity: 0.05,
       dashArray: '10, 5'
     }).addTo(this.map);
@@ -412,7 +463,7 @@ class Map2D {
     this.exerciseAreaLabel = L.marker(center, {
       icon: L.divIcon({
         className: 'exercise-area-label',
-        html: '<div style="background:rgba(233,69,96,0.8);color:#fff;padding:4px 8px;border-radius:4px;font-size:12px;font-weight:bold;">演习区域</div>',
+        html: '<div style="background:rgba(139,148,158,0.85);color:#fff;padding:4px 8px;border-radius:4px;font-size:12px;font-weight:bold;">演习区域</div>',
         iconSize: [80, 20]
       })
     }).addTo(this.map);
@@ -425,6 +476,8 @@ class Map2D {
 
     // 添加网格
     this.addExerciseGrid(bounds);
+    if (this.centerLocked) this.centerOnExerciseArea();
+    return true;
   }
 
   // 添加演习区域内的网格
@@ -448,7 +501,7 @@ class Map2D {
 
       // 水平线
       L.polyline([[lat, lngMin], [lat, lngMax]], {
-        color: '#e94560',
+        color: '#8B949E',
         weight: 1,
         opacity: 0.3,
         dashArray: '5, 5'
@@ -456,7 +509,7 @@ class Map2D {
 
       // 垂直线
       L.polyline([[latMin, lng], [latMax, lng]], {
-        color: '#e94560',
+        color: '#8B949E',
         weight: 1,
         opacity: 0.3,
         dashArray: '5, 5'
@@ -477,9 +530,86 @@ class Map2D {
     return this._defaultOrigin;
   }
 
+  /**
+   * 当前作战区域中心（无自定义区域时使用默认原点）
+   */
+  getExerciseCenter() {
+    if (this.exerciseBounds) {
+      const a = this.exerciseBounds[0];
+      const b = this.exerciseBounds[1];
+      return L.latLng((a[0] + b[0]) / 2, (a[1] + b[1]) / 2);
+    }
+    const origin = this.getDefaultOrigin();
+    return L.latLng(origin.lat, origin.lng);
+  }
+
+  /**
+   * 将地图中心对齐到作战区域中心，不改变当前缩放级别
+   */
+  centerOnExerciseArea(zoom) {
+    if (!this.map) return;
+    this._recentering = true;
+    this.map.setView(this.getExerciseCenter(), zoom ?? this.map.getZoom(), { animate: false });
+    this._recentering = false;
+  }
+
+  /**
+   * 缩放地图以完整显示当前作战区域边界
+   */
+  fitExerciseArea() {
+    if (!this.map) return;
+    const bounds = this.exerciseBounds || [
+      [39.4, 115.9],
+      [40.4, 116.9]
+    ];
+    this._recentering = true;
+    this.map.fitBounds(
+      L.latLngBounds([[bounds[0][0], bounds[0][1]], [bounds[1][0], bounds[1][1]]]),
+      { padding: [24, 24], animate: false }
+    );
+    this._recentering = false;
+  }
+
+  /**
+   * 推演期间锁定中心：缩放/平移后自动回到作战区域中心
+   */
+  setCenterLock(enabled) {
+    if (!this.map || this.centerLocked === !!enabled) return;
+    this.centerLocked = !!enabled;
+
+    if (this.centerLocked) {
+      const enforce = () => {
+        if (this._recentering) return;
+        const center = this.map.getCenter();
+        const target = this.getExerciseCenter();
+        if (Math.abs(center.lat - target.lat) < 1e-9 && Math.abs(center.lng - target.lng) < 1e-9) return;
+        this.centerOnExerciseArea();
+      };
+      this._enforceCenterHandler = enforce;
+      this.map.on('zoomend moveend', enforce);
+      this.centerOnExerciseArea();
+    } else {
+      if (this._enforceCenterHandler) {
+        this.map.off('zoomend moveend', this._enforceCenterHandler);
+        this._enforceCenterHandler = null;
+      }
+    }
+  }
+
   // 地理坐标 -> 仿真坐标
   geoToSim(lat, lng) {
     return CoordinateMath.geoToSim(lat, lng, this.coordTransform, this.getDefaultOrigin());
+  }
+
+  /**
+   * 查询仿真坐标处的地形类型索引
+   */
+  getTerrainTypeAtSim(x, y) {
+    const data = this.terrainData;
+    if (!data?.cols || !data?.rows || !data?.terrainType || !data.width || !data.height) return null;
+    const col = Math.max(0, Math.min(data.cols - 1, Math.floor((x / data.width) * data.cols)));
+    const row = Math.max(0, Math.min(data.rows - 1, Math.floor((y / data.height) * data.rows)));
+    return data.terrainType[row * data.cols + col];
   }
 
   // 仿真坐标 -> 地理坐标
@@ -803,7 +933,7 @@ class Map2D {
           <span style="color: #888;">生命:</span><span>${Math.round(entity.hp)}/${entity.maxHp} (${hpPercent}%)</span>
         </div>
         <div style="margin-top: 8px; padding-top: 8px; border-top: 1px solid #444;">
-          <div style="font-weight: bold; color: #f0883e; margin-bottom: 3px;">⚔️ 火力配置</div>
+          <div style="font-weight: bold; color: #8B949E; margin-bottom: 3px;">⚔️ 火力配置</div>
           <div style="display: grid; grid-template-columns: auto auto; gap: 3px 10px; font-size: 11px;">
             <span style="color: #888;">射程:</span><span>${entity.range || '-'}m</span>
             <span style="color: #888;">伤害:</span><span>${entity.damage || '-'}</span>
@@ -1285,8 +1415,8 @@ class Map2D {
   // 生成统一的 tile ID
   getTileId(coords, layerType = null) {
     const type = layerType || this.getBaseLayerType();
-    // 离线模式下默认使用标准地图的 key
-    const keyType = type === 'offline' ? 'standard' : type;
+    // 离线/空白平面模式下默认使用标准地图的缓存 key
+    const keyType = (type === 'offline' || type === 'blank') ? 'standard' : type;
     return `${keyType}_${coords.z}_${coords.x}_${coords.y}`;
   }
 
@@ -1528,6 +1658,7 @@ class Map2D {
     if (this.baseLayer === this.baseLayers.satellite) return 'satellite';
     if (this.baseLayer === this.baseLayers.terrain) return 'terrain';
     if (this.baseLayer === this.baseLayers.offline) return 'offline';
+    if (this.baseLayer === this.baseLayers.blank) return 'blank';
     return 'standard';
   }
 

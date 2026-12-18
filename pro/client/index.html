@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>SimCombat Pro - 军事仿真推演系统</title>
-  <link rel="stylesheet" href="css/style.css">
+  <link rel="stylesheet" href="css/style.css?v=14">
   <!-- Leaflet CSS（本地 vendor，离线可用） -->
   <link rel="stylesheet" href="vendor/leaflet.css" />
   <!-- Three.js（本地 vendor，离线可用） -->
@@ -85,22 +85,31 @@
         <!-- ---------- 模块一：想定 ---------- -->
         <div class="tab-panel active" data-panel="scenario">
           <div class="workflow-steps" id="workflowSteps">
-            <span class="workflow-step active" data-step="area">1 划区域</span>
+            <span class="workflow-step active" data-step="area">1 模板</span>
             <span class="workflow-step" data-step="deploy">2 部署</span>
             <span class="workflow-step" data-step="target">3 设目标</span>
             <span class="workflow-step" data-step="run">4 推演</span>
           </div>
           <section class="panel-section">
-            <h3>⚙️ 推演模式</h3>
+            <h3>⚙️ 想定模板</h3>
             <div class="setting-row">
-              <label>模式选择:</label>
-              <select id="simMode">
-                <option value="exercise">演习模式</option>
-                <option value="combat">实战模式</option>
+              <label>模板选择:</label>
+              <select id="scenarioTemplate">
+                <option value="blank">空白想定 · 从零部署</option>
+                <optgroup label="预设战术想定">
+                  <option value="skirmish">遭遇战（近距离）</option>
+                  <option value="urban">城市巷战（近距离）</option>
+                  <option value="assault">进攻作战（中距离）</option>
+                  <option value="combined">联合作战（多兵种）</option>
+                  <option value="firepower">火力打击（炮兵支援）</option>
+                  <option value="asymmetric">非对称作战（游击战）</option>
+                </optgroup>
+                <option value="airduel">空战对决 · 双机格斗</option>
               </select>
+              <button id="btnReloadTemplate" class="btn btn-secondary btn-small" title="重新加载当前模板">🔄 重新加载</button>
             </div>
             <div id="modeHint" class="mode-hint">
-              💡 演习模式：请先划定演习区域，配置兵力后再开始推演
+              💡 空白想定：选「部署对象」后可直接添加，也可先划定作战区域
             </div>
           </section>
 
@@ -164,20 +173,6 @@
             </div>
           </section>
 
-          <section class="panel-section preset-scenarios">
-            <h3>🎯 预设想定</h3>
-            <select id="presetScenario">
-              <option value="">-- 选择预设想定 --</option>
-              <option value="skirmish">遭遇战（近距离）</option>
-              <option value="urban">城市巷战（近距离）</option>
-              <option value="assault">进攻作战（中距离）</option>
-              <option value="combined">联合作战（多兵种）</option>
-              <option value="firepower">火力打击（炮兵支援）</option>
-              <option value="asymmetric">非对称作战（游击战）</option>
-            </select>
-            <button id="btnLoadPreset" class="btn btn-secondary" style="margin-top:8px; width:100%">📥 加载预设想定</button>
-          </section>
-
           <input type="file" id="fileInput" style="display:none" accept=".json">
         </div>
 
@@ -233,7 +228,7 @@
             </div>
             <div class="setting-row">
               <label>🎓 训练回合:</label>
-              <input id="rlEpisodes" type="number" value="500" min="10" max="2000" step="10" style="width:72px" title="建议 300~1000 回合，约 3~10 秒">
+              <input id="rlEpisodes" type="number" value="500" min="10" max="2000" step="10" style="width:42px" title="建议 300~1000 回合，约 3~10 秒">
               <button id="btnRlTrain" class="btn btn-secondary btn-small" style="flex:1" title="让两台 AI 自对弈学习机动策略">▶ 自对弈训练</button>
             </div>
             <div class="setting-row">
@@ -246,7 +241,7 @@
               <button id="btnPickBlue" class="btn btn-primary btn-small" style="flex:1">📍 点选蓝方</button>
             </div>
             <div class="btn-group">
-              <button id="btnAutoDeploy" class="btn btn-secondary btn-small" style="flex:1">🎯 对称自动布置</button>
+              <button id="btnAutoDeploy" class="btn btn-secondary btn-small" style="flex:1">🎯 对称布置</button>
               <button id="btnStartDuel" class="btn btn-success btn-small" style="flex:1">⚔️ 开始格斗</button>
             </div>
             <div class="btn-group">
@@ -330,25 +325,42 @@
             <div class="setting-row">
               <label>底图类型:</label>
               <select id="baseMapType">
-                <option value="offline" selected>离线网格(快速)</option>
+                <option value="blank" selected>空白平面(默认)</option>
+                <option value="offline">离线网格(缓存瓦片)</option>
                 <option value="standard">标准地图(在线)</option>
                 <option value="satellite">卫星影像(在线)</option>
                 <option value="terrain">地形图(在线)</option>
               </select>
             </div>
             <div class="setting-row">
-              <label>离线模式:</label>
+              <label>在线地图API:</label>
               <label class="switch">
-                <input type="checkbox" id="offlineMode" checked>
+                <input type="checkbox" id="allowOnlineMaps">
                 <span class="slider"></span>
               </label>
-              <span id="offlineStatus" style="font-size:11px; color:#58a6ff;">离线模式</span>
+              <span id="offlineStatus" style="font-size:11px; color:#8B949E;">已关闭 · 空白平面</span>
             </div>
-            <div class="setting-row" id="cacheControls">
+            <div class="setting-row" id="cacheControls" style="display:none">
               <button id="btnCacheArea" class="btn btn-small">缓存当前区域</button>
               <button id="btnClearCache" class="btn btn-small">清理缓存</button>
             </div>
-            <div class="editor-hint">💡 在线底图加载失败时会自动切换为离线网格底图</div>
+            <div class="editor-hint">💡 默认空白平面，放大不显示道路建筑；叠加地形后可直接查看高程与类型。需要街道底图可启用在线地图或选离线网格。</div>
+          </section>
+
+          <section class="panel-section">
+            <h3>⛰️ 地形预设</h3>
+            <div class="setting-row">
+              <label>地形类型:</label>
+              <select id="terrainPreset">
+                <option value="mixed">混合地形（默认）</option>
+                <option value="plain">平原林地</option>
+                <option value="mountain">山地峡谷</option>
+                <option value="urban">城市街区</option>
+                <option value="desert">沙漠绿洲</option>
+              </select>
+              <button id="btnApplyTerrain" class="btn btn-small">应用</button>
+            </div>
+            <div class="editor-hint">💡 地形会影响地面单位通行速度、隐蔽与视野；切换后单位自动贴合高程</div>
           </section>
 
           <section class="panel-section">
@@ -381,7 +393,7 @@
                 <input type="checkbox" id="enableSmartAI" checked>
                 <span class="slider"></span>
               </label>
-              <span id="smartAIStatus" style="font-size:11px; color:#58a6ff;">已启用</span>
+              <span id="smartAIStatus" style="font-size:11px; color:#8B949E;">已启用</span>
             </div>
             <div class="setting-row">
               <label>战术风格:</label>
@@ -587,19 +599,19 @@
     })();
   </script>
   <!-- 攻击动画 -->
-  <script src="js/AttackAnimations.js"></script>
+  <script src="js/AttackAnimations.js?v=14"></script>
   <!-- 共享坐标服务 -->
-  <script src="../shared/CoordinateMath.js"></script>
+  <script src="../shared/CoordinateMath.js?v=14"></script>
   <!-- 场景抽象 -->
-  <script src="js/scene/SceneAdapter.js"></script>
-  <script src="js/scene/SceneRegistry.js"></script>
-  <script src="js/scene/ModelLibrary.js"></script>
+  <script src="js/scene/SceneAdapter.js?v=14"></script>
+  <script src="js/scene/SceneRegistry.js?v=14"></script>
+  <script src="js/scene/ModelLibrary.js?v=14"></script>
   <!-- 主程序 -->
-  <script src="js/Map2D.js"></script>
-  <script src="js/View3D.js"></script>
-  <script src="js/AirDuel.js"></script>
-  <script src="js/EquipmentPanel.js"></script>
-  <script src="js/StatsPanel.js"></script>
-  <script src="js/main.js"></script>
+  <script src="js/Map2D.js?v=14"></script>
+  <script src="js/View3D.js?v=14"></script>
+  <script src="js/AirDuel.js?v=14"></script>
+  <script src="js/EquipmentPanel.js?v=14"></script>
+  <script src="js/StatsPanel.js?v=14"></script>
+  <script src="js/main.js?v=14"></script>
 </body>
 </html>

@@ -112,6 +112,18 @@ class AirDuel {
     return this.pickMode !== null;
   }
 
+  /**
+   * 退出起飞点点选，避免拦截普通对象部署
+   */
+  cancelPick() {
+    if (!this.pickMode) return;
+    this.pickMode = null;
+    if (this.el.btnPickRed) this.el.btnPickRed.textContent = '📍 点选红方';
+    if (this.el.btnPickBlue) this.el.btnPickBlue.textContent = '📍 点选蓝方';
+    if (this.map2d?.map) this.map2d.map.getContainer().style.cursor = '';
+    this.setHint('💡 点选双方出身位置后开始格斗，或直接「对称自动布置」');
+  }
+
   togglePick(side) {
     this.pickMode = this.pickMode === side ? null : side;
     const other = side === 'red' ? this.el.btnPickBlue : this.el.btnPickRed;
@@ -133,14 +145,31 @@ class AirDuel {
     }
   }
 
+  /**
+   * 空战部署前自愈坐标基准，不再用弹窗阻断用户
+   */
+  ensureDuelCoordinateFrame() {
+    if (this.map2d?.coordTransform) return true;
+    if (this.app?.ensureCoordinateFrame?.() || this.app?.installDefaultCoordinateFrame?.()) {
+      return !!this.map2d?.coordTransform;
+    }
+
+    const CM = window.CoordinateMath;
+    const defaultBounds = [[39.4, 115.9], [40.4, 116.9]];
+    if (CM?.createTransform) {
+      const bounds = CM.DEFAULT_BOUNDS || defaultBounds;
+      this.map2d.exerciseBounds = bounds;
+      this.map2d.coordTransform = CM.createTransform(bounds);
+      return !!this.map2d.coordTransform;
+    }
+    return false;
+  }
+
   handleMapClick(e) {
     if (!this.pickMode || !e?.latlng) return false;
 
-    // 未划定演习区域时坐标无法换算，提示用户先设置区域
-    if (!this.map2d?.coordTransform) {
-      alert('请先点击工具栏「📍 划定区域」设置演习区域，或切换到实战模式后再布置战机');
-      this.pickMode = null;
-      if (this.map2d?.map) this.map2d.map.getContainer().style.cursor = '';
+    if (!this.ensureDuelCoordinateFrame()) {
+      this.setHint('⚠️ 坐标基准暂不可用，请刷新页面后重试');
       return true;
     }
 
@@ -177,8 +206,8 @@ class AirDuel {
   }
 
   autoDeploy() {
-    if (!this.map2d?.coordTransform) {
-      alert('请先点击工具栏「📍 划定区域」设置演习区域，或切换到实战模式后再自动布置');
+    if (!this.ensureDuelCoordinateFrame()) {
+      this.setHint('⚠️ 坐标基准暂不可用，请刷新页面后重试');
       return;
     }
 

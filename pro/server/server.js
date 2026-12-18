@@ -13,6 +13,7 @@ const Simulation = require('./src/engine/Simulation');
 const StateBroadcaster = require('./src/engine/StateBroadcaster');
 const { validateCommand } = require('./src/commands/CommandRouter');
 const {
+  getEquipment,
   listEquipment,
   upsertEquipment,
   deleteEquipment,
@@ -38,8 +39,8 @@ const sim = new Simulation({
   maxReplayFrames: 20000
 });
 
-// 回放存储（内存中，服务器重启后丢失）
-const savedReplays = new Map();
+// 回放索引：只保存名称与文件元信息，不缓存回放帧
+const replayIndex = new Map();
 
 // 创建 replay 目录
 const REPLAY_DIR = path.join(__dirname, 'replay');
@@ -48,29 +49,38 @@ if (!fs.existsSync(REPLAY_DIR)) {
   console.log(`创建回放目录: ${REPLAY_DIR}`);
 }
 
-// 从文件加载已保存的回放
+// 启动时只扫描文件名与修改时间，不读取/解析回放帧
 function loadReplaysFromDisk() {
   try {
     const files = fs.readdirSync(REPLAY_DIR);
-    let loadedCount = 0;
+    replayIndex.clear();
     files.forEach(file => {
-      if (file.endsWith('.json')) {
-        try {
-          const filePath = path.join(REPLAY_DIR, file);
-          const content = fs.readFileSync(filePath, 'utf8');
-          const replayData = JSON.parse(content);
-          if (replayData.name && replayData.replay) {
-            savedReplays.set(replayData.name, replayData);
-            loadedCount++;
-          }
-        } catch (err) {
-          console.warn(`加载回放文件失败: ${file}`, err.message);
-        }
-      }
+      if (!file.endsWith('.json')) return;
+      const name = path.basename(file, '.json');
+      const stat = fs.statSync(path.join(REPLAY_DIR, file));
+      replayIndex.set(name, {
+        name,
+        fileName: file,
+        savedAt: stat.mtime.toISOString()
+      });
     });
-    console.log(`从磁盘加载了 ${loadedCount} 个回放文件`);
+    console.log(`已索引 ${replayIndex.size} 个回放（未加载帧数据）`);
   } catch (err) {
     console.error('读取回放目录失败:', err.message);
+  }
+}
+
+// 按需从磁盘读取单个回放
+function readReplayFromDisk(name) {
+  const entry = replayIndex.get(name);
+  if (!entry) return null;
+  try {
+    const content = fs.readFileSync(path.join(REPLAY_DIR, entry.fileName), 'utf8');
+    const replayData = JSON.parse(content);
+    return replayData && replayData.replay ? replayData : null;
+  } catch (err) {
+    console.error(`读取回放失败: ${name}`, err.message);
+    return null;
   }
 }
 
@@ -80,6 +90,12 @@ function saveReplayToDisk(name, replayData) {
     const fileName = `${name.replace(/[^a-zA-Z0-9一-龥_-]/g, '_')}.json`;
     const filePath = path.join(REPLAY_DIR, fileName);
     fs.writeFileSync(filePath, JSON.stringify(replayData, null, 2));
+    const stat = fs.statSync(filePath);
+    replayIndex.set(name, {
+      name,
+      fileName,
+      savedAt: stat.mtime.toISOString()
+    });
     console.log(`回放缓存到磁盘: ${fileName}`);
     return true;
   } catch (err) {
@@ -95,6 +111,7 @@ function deleteReplayFromDisk(name) {
     const filePath = path.join(REPLAY_DIR, fileName);
     if (fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
+      replayIndex.delete(name);
       console.log(`删除回放文件: ${fileName}`);
       return true;
     }
@@ -276,6 +293,11 @@ function handleCommand(ws, data) {
     case 'createEntity':
       if (data.config) {
         try {
+          const equip = getEquipment(data.config.equipmentType);
+          const mobility = equip?.mobility || 'wheeled';
+          if (!sim.terrain.isPassableFor(Number(data.config.x), Number(data.config.y), mobility)) {
+            throw new Error(`该地形不能部署 ${equip?.name || data.config.equipmentType}`);
+          }
           const entity = sim.createEntity(data.config);
           console.log(`Created entity: ${entity.id} (${entity.side} ${entity.equipmentType})`);
           broadcastState();
@@ -501,9 +523,7 @@ function handleCommand(ws, data) {
             equipmentType: e.equipmentType
           }))
         };
-        savedReplays.set(data.name, replayData);
-
-        // 同时保存到磁盘
+        // 仅写入磁盘并更新轻量索引，不在内存中保存完整回放
         const savedToDisk = saveReplayToDisk(data.name, replayData);
 
         console.log(`Replay saved: ${data.name} (${replayData.replay.length} frames)`);
@@ -522,12 +542,9 @@ function handleCommand(ws, data) {
       break;
 
     case 'listReplays':
-      const replays = Array.from(savedReplays.entries()).map(([name, data]) => ({
-        name,
-        savedAt: data.savedAt,
-        frameCount: data.replay.length,
-        entityCount: data.entities.length,
-        winner: data.stats.winner
+      const replays = Array.from(replayIndex.values()).map(entry => ({
+        name: entry.name,
+        savedAt: entry.savedAt
       }));
       ws.send(JSON.stringify({
         type: 'replayList',
@@ -535,9 +552,9 @@ function handleCommand(ws, data) {
       }));
       break;
 
-    case 'loadReplay':
-      if (data.name && savedReplays.has(data.name)) {
-        const replayData = savedReplays.get(data.name);
+    case 'loadReplay': {
+      const replayData = data.name ? readReplayFromDisk(data.name) : null;
+      if (replayData) {
         ws.send(JSON.stringify({
           type: 'replay',
           replay: replayData.replay,
@@ -546,20 +563,18 @@ function handleCommand(ws, data) {
           initialScene: replayData.initialScene || null,
           finalResult: replayData.finalResult || null
         }));
-        console.log(`Replay loaded: ${data.name}`);
+        console.log(`Replay loaded from disk: ${data.name}`);
       } else {
         ws.send(JSON.stringify({
           type: 'error',
-          message: '回放不存在: ' + data.name
+          message: '回放不存在或读取失败: ' + data.name
         }));
       }
       break;
+    }
 
     case 'deleteReplay':
-      if (data.name && savedReplays.has(data.name)) {
-        savedReplays.delete(data.name);
-
-        // 同时删除磁盘文件
+      if (data.name && replayIndex.has(data.name)) {
         const deletedFromDisk = deleteReplayFromDisk(data.name);
 
         console.log(`Replay deleted: ${data.name}`);
@@ -591,6 +606,30 @@ function handleCommand(ws, data) {
         type: 'terrain',
         terrain: sim.terrain.exportTerrain()
       }));
+      break;
+
+    case 'setTerrainPreset':
+      sim.terrain.generatePreset(data.preset || 'mixed');
+      // 地形切换后：地面/海上单位迁移到最近可通行位置，空中单位保持当前高度
+      for (const entity of sim.entities) {
+        if (entity.category === 'air') continue;
+        const fitted = sim.terrain.findNearestPassable(
+          entity.x,
+          entity.y,
+          entity.mobilityType || 'wheeled'
+        );
+        if (fitted) {
+          entity.x = fitted.x;
+          entity.y = fitted.y;
+        }
+        entity.z = sim.terrain.getElevation(entity.x, entity.y) + (entity.height || 0);
+      }
+      broadcaster.broadcast({
+        type: 'terrain',
+        terrain: sim.terrain.exportTerrain(),
+        autoShow: true
+      });
+      broadcastState();
       break;
 
     case 'reset':
@@ -765,7 +804,11 @@ app.post('/api/terrain/upload', (req, res) => {
   }
 });
 
+// 避免浏览器自动请求 favicon 产生 404 噪音
+app.get('/favicon.ico', (req, res) => res.status(204).end());
+
 // 静态文件服务
+app.use('/shared', express.static(path.join(__dirname, '../shared')));
 app.use(express.static(path.join(__dirname, '../client')));
 
 // 默认页面
