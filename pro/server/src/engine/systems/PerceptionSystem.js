@@ -3,9 +3,18 @@
  * 包含：视觉、雷达、声纳、红外等多种传感器
  */
 class PerceptionSystem {
-  constructor(terrain) {
+  constructor(terrain, world = null) {
     this.terrain = terrain;
+    this.world = world;
     this.contacts = new Map(); // entity -> detected contacts
+  }
+
+  _transform(entity) {
+    return this.world ? this.world.getTransform(entity) : entity;
+  }
+
+  _health(entity) {
+    return this.world ? this.world.getHealth(entity) : entity;
   }
 
   // 更新所有单位的感知
@@ -14,7 +23,7 @@ class PerceptionSystem {
     this.contacts.clear();
 
     for (const entity of entities) {
-      if (entity.hp <= 0) continue;
+      if (this._health(entity).hp <= 0) continue;
 
       const detected = this.detectEntities(entity, entities);
       this.contacts.set(entity.id, detected);
@@ -39,7 +48,7 @@ class PerceptionSystem {
     const detected = [];
 
     for (const target of allEntities) {
-      if (target.id === detector.id || target.hp <= 0) continue;
+      if (target.id === detector.id || this._health(target).hp <= 0) continue;
 
       const detection = this.checkDetection(detector, target);
       if (detection.detected) {
@@ -56,14 +65,16 @@ class PerceptionSystem {
 
   // 检测判定
   checkDetection(detector, target) {
-    const dist = Math.hypot(target.x - detector.x, target.y - detector.y);
+    const detectorTf = this._transform(detector);
+    const targetTf = this._transform(target);
+    const dist = Math.hypot(targetTf.x - detectorTf.x, targetTf.y - detectorTf.y);
 
     // 1. 视觉检测
-    const visual = this.checkVisualDetection(detector, target, dist);
+    const visual = this.checkVisualDetection(detector, target, dist, detectorTf, targetTf);
     if (visual.detected) return visual;
 
     // 2. 雷达检测
-    const radar = this.checkRadarDetection(detector, target, dist);
+    const radar = this.checkRadarDetection(detector, target, dist, detectorTf, targetTf);
     if (radar.detected) return radar;
 
     // 3. 声纳检测（水下）
@@ -78,19 +89,19 @@ class PerceptionSystem {
   }
 
   // 视觉检测
-  checkVisualDetection(detector, target, dist) {
+  checkVisualDetection(detector, target, dist, detectorTf = detector, targetTf = target) {
     const visionRange = detector.vision || 500;
     if (dist > visionRange) return { detected: false };
 
     // 视线检查
     const los = this.terrain.hasLineOfSight(
-      detector.x, detector.y, target.x, target.y,
+      detectorTf.x, detectorTf.y, targetTf.x, targetTf.y,
       detector.height, target.height
     );
     if (!los) return { detected: false };
 
     // 目标隐蔽性
-    const targetTerrain = this.terrain.getTerrainParams(target.x, target.y);
+    const targetTerrain = this.terrain.getTerrainParams(targetTf.x, targetTf.y);
     const concealment = (target.signature || 0.5) * targetTerrain.cover;
 
     // 距离衰减
@@ -111,7 +122,7 @@ class PerceptionSystem {
   }
 
   // 雷达检测
-  checkRadarDetection(detector, target, dist) {
+  checkRadarDetection(detector, target, dist, detectorTf = detector, targetTf = target) {
     if (!detector.detection || target.stealth) return { detected: false };
 
     const radarRange = detector.detection * 10; // 雷达探测距离
@@ -125,7 +136,7 @@ class PerceptionSystem {
 
     // 地形遮挡（雷达可部分穿透）
     const terrainBlock = 1 - this.terrain.getVisibilityFactor(
-      detector.x, detector.y, target.x, target.y
+      detectorTf.x, detectorTf.y, targetTf.x, targetTf.y
     );
 
     // 电子干扰影响

@@ -1,81 +1,7 @@
 /**
  * SimCombat Pro - 主程序
  */
-(function ensureCoordinateMathFallback() {
-  if (typeof window === 'undefined' || window.CoordinateMath) return;
-
-  const DEFAULT_BOUNDS = [[39.4, 115.9], [40.4, 116.9]];
-  const SIM_MIN = 0;
-  const SIM_MAX = 10000;
-  const DEFAULT_LAT_RANGE = 0.09;
-  const DEFAULT_LNG_RANGE = 0.11;
-
-  const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
-  const normalizeBounds = (bounds) => {
-    if (!Array.isArray(bounds) || bounds.length !== 2) return null;
-    const [a, b] = bounds;
-    if (!Array.isArray(a) || !Array.isArray(b)) return null;
-    if (![a[0], a[1], b[0], b[1]].every(Number.isFinite)) return null;
-    return [
-      [Math.min(a[0], b[0]), Math.min(a[1], b[1])],
-      [Math.max(a[0], b[0]), Math.max(a[1], b[1])]
-    ];
-  };
-  const isAreaValid = (bounds) => {
-    const b = normalizeBounds(bounds);
-    return !!b && b[1][0] - b[0][0] > 0 && b[1][1] - b[0][1] > 0;
-  };
-  const createTransform = (bounds) => {
-    const b = normalizeBounds(bounds);
-    if (!b) return null;
-    return {
-      latMin: b[0][0],
-      lngMin: b[0][1],
-      latRange: b[1][0] - b[0][0],
-      lngRange: b[1][1] - b[0][1],
-      simMin: SIM_MIN,
-      simMax: SIM_MAX
-    };
-  };
-  const geoToSim = (lat, lng, transform, defaultOrigin) => {
-    if (transform) {
-      const x = ((Number(lng) - transform.lngMin) / transform.lngRange) * SIM_MAX;
-      const y = ((Number(lat) - transform.latMin) / transform.latRange) * SIM_MAX;
-      return { x: Math.round(clamp(x, SIM_MIN, SIM_MAX)), y: Math.round(clamp(y, SIM_MIN, SIM_MAX)) };
-    }
-    const origin = defaultOrigin || { lat: 39.4, lng: 115.9 };
-    const x = ((Number(lng) - (origin.lng - DEFAULT_LNG_RANGE / 2)) / DEFAULT_LNG_RANGE) * SIM_MAX;
-    const y = ((Number(lat) - (origin.lat - DEFAULT_LAT_RANGE / 2)) / DEFAULT_LAT_RANGE) * SIM_MAX;
-    return { x: Math.round(clamp(x, SIM_MIN, SIM_MAX)), y: Math.round(clamp(y, SIM_MIN, SIM_MAX)) };
-  };
-  const simToGeo = (x, y, transform, defaultOrigin) => {
-    if (transform) {
-      return {
-        lat: transform.latMin + (Number(y) / SIM_MAX) * transform.latRange,
-        lng: transform.lngMin + (Number(x) / SIM_MAX) * transform.lngRange
-      };
-    }
-    const origin = defaultOrigin || { lat: 39.4, lng: 115.9 };
-    return {
-      lat: origin.lat - DEFAULT_LAT_RANGE / 2 + (Number(y) / SIM_MAX) * DEFAULT_LAT_RANGE,
-      lng: origin.lng - DEFAULT_LNG_RANGE / 2 + (Number(x) / SIM_MAX) * DEFAULT_LNG_RANGE
-    };
-  };
-
-  window.CoordinateMath = {
-    SIM_MIN,
-    SIM_MAX,
-    DEFAULT_BOUNDS,
-    DEFAULT_LAT_RANGE,
-    DEFAULT_LNG_RANGE,
-    clamp,
-    normalizeBounds,
-    isAreaValid,
-    createTransform,
-    geoToSim,
-    simToGeo
-  };
-})();
+/* 坐标服务由 shared/CoordinateMath.js 提供（见 index.html） */
 
 const SCENARIO_TEMPLATE_NAMES = {
   blank: '空白想定 · 从零部署',
@@ -108,6 +34,15 @@ class SimCombatApp {
     this.terrain = null;
     this.replay = null;
     this.selectedEntity = null;
+
+    // 核心接缝：单一状态源 / 命令客户端 / 回放控制器 / 新手引导
+    this.store = new AppState();
+    this.commandClient = null;
+    this.replayController = null;
+    this.guide = null;
+    this.situationPanel = null;
+    this.dockableModules = null;
+    this.phase = 'editing';
 
     // 视图组件
     this.map2d = null;
@@ -176,55 +111,164 @@ class SimCombatApp {
     this.bindEvents();
     this.initRLControls();
 
+    // 核心接缝：新手引导与流程状态（依赖 store 与已绑定的 UI 事件）
+    if (typeof WorkflowGuide !== 'undefined') {
+      this.guide = new WorkflowGuide(this, this.store);
+    }
+
     // 连接WebSocket
     this.connect();
 
-    // 启动小地图渲染
-    setInterval(() => this.minimapRender(), 100);
+    // 页面卸载时释放场景资源（定时器/WebGL/模型材质）
+    window.addEventListener('beforeunload', () => {
+      this.sceneRegistry?.dispose?.();
+      this.commandClient?.close?.();
+      this.situationPanel?.dispose?.();
+      this.dockableModules?.dispose?.();
+    });
   }
 
   connect() {
-    const wsUrl = `ws://${location.host}`;
-    this.updateConnectionStatus('connecting');
+    if (typeof CommandClient === 'undefined') {
+      console.error('CommandClient 未加载');
+      return;
+    }
+    if (!this.commandClient) {
+      this.commandClient = new CommandClient({
+        url: `ws://${location.host}`,
+        onStatus: (status) => this.updateConnectionStatus(status),
+        onOpen: () => {
+          this.addLog('已连接到服务器', 'success');
+          // 连接成功后只请求只读数据，不修改服务端现场
+          this.refreshReplayList();
+          Promise.resolve(this.equipmentPanel?.load()).then(() => {
+            this._syncEquipmentModels(this.equipmentPanel?.database);
+          });
+          this.refreshRLStatus();
+          this.send({ cmd: 'getTerrain' });
+        },
+        onMessage: (data) => this.handleMessage(data)
+      });
+    }
+    this.commandClient.connect();
+  }
 
-    this.ws = new WebSocket(wsUrl);
+  /**
+   * 应用服务端下发的完整状态或合并后的差分状态
+   */
+  _applyServerState(state, phase) {
+    this.phase = phase;
+    if (state) {
+      const prev = this.store.getAll();
+      const nextEntities = state.entities || [];
+      const nextStats = state.stats || null;
+      const patch = { phase };
+      // 仅在数量/关键统计变化时写库，避免每 tick 触发引导重绘
+      if ((prev.entities?.length || 0) !== nextEntities.length) patch.entities = nextEntities;
+      const statsKey = (s) => s ? `${s.redUnits ?? 0}|${s.blueUnits ?? 0}|${s.winner || ''}|${s.endTime || ''}` : '';
+      if (statsKey(prev.stats) !== statsKey(nextStats)) patch.stats = nextStats;
+      this.store.set(patch);
+    }
+    // 回放阶段：等待 replay 帧数据接管画面，避免旧实时状态闪现或误触发结算
+    if (phase === 'replay') return;
+    this.updateState(state);
+  }
 
-    this.ws.onopen = () => {
-      this.updateConnectionStatus('connected');
-      this.addLog('已连接到服务器', 'success');
-
-      // 连接成功后只请求只读数据，不修改服务端现场
-      this.refreshReplayList();
-      this.equipmentPanel?.load();
-      this.refreshRLStatus();
-      this.send({ cmd: 'getTerrain' });
+  /**
+   * 将装备库中的视觉描述同步到 3D 视图，并在模型就绪后替换降级几何体
+   */
+  _syncEquipmentModels(database) {
+    if (!this.view3d || !database) return;
+    this.view3d.setModelDescriptors?.(database);
+    this.view3d.onModelsLoaded = () => {
+      if (!this.state) return;
+      const showLabels = document.getElementById('showLabels')?.checked ?? false;
+      const showRange = document.getElementById('showRange')?.checked ?? false;
+      this.sceneRegistry.sync(this.state.entities, { showLabels, showRange });
     };
+    for (const entity of this.state?.entities || []) {
+      if (entity.equipmentType) this.view3d.ensureModel?.(entity.equipmentType);
+    }
+  }
 
-    this.ws.onmessage = (event) => {
-      const data = JSON.parse(event.data);
-      this.handleMessage(data);
-    };
-
-    this.ws.onclose = () => {
-      this.updateConnectionStatus('disconnected');
-      setTimeout(() => this.connect(), 3001);
-    };
-
-    this.ws.onerror = () => {
-      this.updateConnectionStatus('disconnected');
-    };
+  /**
+   * 将工具栏的地形样式/等高线选项同步到 3D 视图
+   */
+  _applyTerrainStyleTo3D() {
+    if (!this.view3d?.setTerrainStyle) return;
+    const mode = document.getElementById('terrainStyle')?.value || 'type';
+    const contours = !!document.getElementById('showContours')?.checked;
+    this.view3d.setTerrainStyle({ mode, contours, interval: 50 });
   }
 
   handleMessage(data) {
     switch (data.type) {
-      case 'state':
+      case 'state': {
         if (data.terrain) {
           this.terrain = data.terrain;
           this.map2d?.loadTerrain(this.terrain);
           this.view3d?.loadTerrain?.(this.terrain);
+          this._applyTerrainStyleTo3D?.();
+          this.store.set({ hasTerrain: !!this.terrain });
         }
-        this.updateState(data.state);
+        const phase = data.phase || (data.state?.isRunning ? 'running'
+          : (data.state?.stats?.winner || data.state?.stats?.endTime) ? 'finished' : 'editing');
+        this._stateResyncRequested = false;
+        this._lastDeltaSeq = Number.isFinite(Number(data.seq)) && data.seq !== null
+          ? Number(data.seq)
+          : null;
+        this._applyServerState(data.state, phase);
         break;
+      }
+      case 'stateDelta': {
+        const phase = data.phase || this.phase;
+        if (phase === 'replay') {
+          this.phase = phase;
+          this.store.set({ phase });
+          break;
+        }
+        if (this.replayActive) break;
+        if (!this.state || !Array.isArray(this.state.entities)) {
+          if (!this._stateResyncRequested) {
+            this._stateResyncRequested = true;
+            this.send({ cmd: 'getState' });
+          }
+          break;
+        }
+        const seq = data.seq !== null && data.seq !== undefined ? Number(data.seq) : NaN;
+        if (Number.isFinite(seq) && this._lastDeltaSeq !== null && this._lastDeltaSeq !== undefined) {
+          // 旧包/重复包直接丢弃
+          if (seq <= this._lastDeltaSeq) break;
+          // 序号不连续：请求一次全量重新对齐
+          if (seq > this._lastDeltaSeq + 1) {
+            if (!this._stateResyncRequested) {
+              this._stateResyncRequested = true;
+              this.send({ cmd: 'getState' });
+            }
+            break;
+          }
+        }
+        this._stateResyncRequested = false;
+        const map = new Map(this.state.entities.map(e => [e.id, e]));
+        for (const id of data.removed || []) map.delete(id);
+        for (const e of data.added || []) map.set(e.id, e);
+        for (const e of data.updated || []) map.set(e.id, e);
+        const merged = {
+          ...this.state,
+          entities: [...map.values()],
+          stats: data.stats,
+          time: data.time,
+          stepCount: data.stepCount,
+          isRunning: data.isRunning,
+          combatEvents: data.combatEvents || [],
+          duel: data.duel ?? null,
+          missiles: data.missiles !== undefined ? data.missiles : (this.state.missiles || []),
+          trails: data.trails !== undefined ? data.trails : (this.state.trails || [])
+        };
+        if (Number.isFinite(seq)) this._lastDeltaSeq = seq;
+        this._applyServerState(merged, phase);
+        break;
+      }
       case 'terrain': {
         this.terrain = data.terrain;
         if (data.autoShow) {
@@ -237,7 +281,13 @@ class SimCombatApp {
           if (showTerrain) this.map2d.showTerrainOverlay(true);
         }
         this.view3d?.loadTerrain?.(this.terrain);
+        this._applyTerrainStyleTo3D?.();
         if (this.view3d && showTerrain) this.view3d.setTerrainVisible?.(true);
+        this.store.set({
+          hasTerrain: !!this.terrain,
+          terrainVersion: data.terrainVersion ?? this.store.get('terrainVersion'),
+          terrainApplied: showTerrain
+        });
         break;
       }
       case 'replay':
@@ -251,6 +301,7 @@ class SimCombatApp {
         break;
       case 'replaySaved':
         this.addLog(`回放已保存: ${data.name} (${data.frameCount}帧)`, 'success');
+        if (!data._silent) Toast.success(`回放已保存：${data.name}`);
         this.refreshReplayList();
         break;
       case 'replayDeleted':
@@ -259,6 +310,7 @@ class SimCombatApp {
         break;
       case 'error':
         this.addLog(`错误: ${data.message}`, 'error');
+        Toast.error(data.message || '操作失败');
         break;
       case 'entityDetails':
         this.showEntityDetails(data.details);
@@ -266,29 +318,38 @@ class SimCombatApp {
       case 'equipment':
         this.equipmentPanel?.setDatabase(data);
         this.refreshEquipmentOptions(data.database, data.custom);
-        this.view3d?.setModelDescriptors?.(data.database || {});
-        this.view3d.onModelsLoaded = () => {
-          if (!this.state) return;
-          const showLabels = document.getElementById('showLabels')?.checked ?? false;
-          const showRange = document.getElementById('showRange')?.checked ?? false;
-          this.sceneRegistry.sync(this.state.entities, { showLabels, showRange });
-        };
+        this._syncEquipmentModels(data.database);
         break;
       case 'rlStatus':
         this.updateRLStatus(data.status);
         break;
       case 'rlTrained': {
         const s = data.stats || {};
-        this.addLog(`RL 训练完成：${s.episodes} 回合，Q 状态 ${s.states} 个，平均 ${s.avgSteps} 步，耗时 ${s.durationSec}s`, 'success');
+        const msg = `RL 训练完成：${s.episodes} 回合，Q 状态 ${s.states} 个，平均 ${s.avgSteps} 步，耗时 ${s.durationSec}s`;
+        this.addLog(msg, 'success');
+        Toast.success('RL 训练完成，已启用强化学习策略，可直接开始格斗');
+        this._setDuelPolicy('rl');
         break;
       }
       case 'commandResult': {
-        const cmdNames = { move: '移动', attack: '攻击', hold: '部署' };
+        const cmdNames = {
+          move: '移动', attack: '攻击', hold: '部署',
+          applyTemplate: '应用想定模板', resetSession: '重置推演', reset: '重置推演',
+          start: '开始推演', stop: '停止推演', step: '单步推演',
+          setTerrainPreset: '切换地形', loadScenario: '加载想定', clearAllEntities: '清空画布',
+          createEntity: '部署单位', removeEntity: '移除单位', saveReplay: '保存回放',
+          loadReplay: '读取回放', replayExit: '退出回放'
+        };
         const cmdName = cmdNames[data.cmd] || data.cmd;
         if (data.success) {
-          this.addLog(`命令执行成功: ${cmdName}`, 'success');
+          this.addLog(`命令执行成功: ${cmdName}${data.message ? `（${data.message}）` : ''}`, 'success');
+          if (['applyTemplate', 'resetSession', 'start', 'stop', 'replayExit', 'saveReplay', 'loadReplay'].includes(data.cmd)) {
+            Toast.success(data.message || `${cmdName}成功`);
+          }
         } else {
-          this.addLog(`命令执行失败: ${cmdName}${data.message ? `（${data.message}）` : ''}`, 'error');
+          const reason = data.message || '未知原因';
+          this.addLog(`命令执行失败: ${cmdName}（${reason}）`, 'error');
+          Toast.error(`${cmdName}失败：${reason}`);
         }
         break;
       }
@@ -351,9 +412,7 @@ class SimCombatApp {
   initRLControls() {
     const policySel = document.getElementById('duelPolicy');
     policySel?.addEventListener('change', () => {
-      this.send({ cmd: 'setDuelPolicy', policy: policySel.value });
-      const label = { rule: '规则专家系统', hybrid: '混合（RL 机动 + 规则兜底）', rl: '强化学习 Q-learning' }[policySel.value];
-      this.addLog(`空战决策策略：${label}`, 'info');
+      this._setDuelPolicy(policySel.value);
     });
 
     document.getElementById('btnRlTrain')?.addEventListener('click', async () => {
@@ -367,8 +426,11 @@ class SimCombatApp {
         const json = await res.json();
         if (!json.success) throw new Error(json.message || '训练未启动');
         this.addLog(`RL 自对弈训练开始：${episodes} 回合`, 'success');
+        Toast.info('自对弈训练已开始，完成后将自动启用 RL 策略');
+        this._setDuelPolicy('rl', { silent: true });
       } catch (err) {
         this.addLog(`RL 训练启动失败: ${err.message}`, 'error');
+        Toast.error(`RL 训练启动失败：${err.message}`);
       }
     });
 
@@ -386,6 +448,16 @@ class SimCombatApp {
         this.addLog(`清空失败: ${err.message}`, 'error');
       }
     });
+  }
+
+  /** 设置空战决策策略并同步下拉与日志 */
+  _setDuelPolicy(policy, { silent = false } = {}) {
+    const policySel = document.getElementById('duelPolicy');
+    if (policySel) policySel.value = policy;
+    this.send({ cmd: 'setDuelPolicy', policy });
+    if (silent) return;
+    const label = { rule: '规则专家系统', hybrid: '混合（RL 机动 + 规则兜底）', rl: '强化学习 Q-learning' }[policy];
+    this.addLog(`空战决策策略：${label}`, 'info');
   }
 
   /** 拉取一次 RL 策略状态 */
@@ -425,6 +497,18 @@ class SimCombatApp {
     if (this.replayActive) return;
     this.state = state;
     this.syncSimulationCenterLock(state.isRunning);
+    if ((this.store.get('entities')?.length || 0) !== (state.entities?.length || 0)) {
+      this.store.set({ entities: state.entities || [] });
+    }
+    // 正在推演/待机时同步权威阶段，结束态自动切到复盘步骤
+    if (!this.replayActive) {
+      const fallbackPhase = state.isRunning ? 'running'
+        : (state.stats?.winner || state.stats?.endTime) ? 'finished' : 'editing';
+      if (this.store.get('phase') !== fallbackPhase && this.phase !== 'replay') {
+        this.phase = fallbackPhase;
+        this.store.set({ phase: fallbackPhase });
+      }
+    }
 
     const showLabels = document.getElementById('showLabels').checked;
     const showRange = document.getElementById('showRange').checked;
@@ -524,13 +608,41 @@ class SimCombatApp {
     document.getElementById('statusText').className = state.isRunning ? 'badge running' : 'badge stopped';
     this.updateControlsByState(state.isRunning, this.replayActive || this.replayPlaying);
 
-    // 推演结束只弹一次统一的结果对话框（胜负 + 回放保存）
+    // 推演结束只弹一次统一的结果对话框（胜负 + 回放自动归档）
     if (state.isRunning) {
       this._endDialogShown = false;
     } else if (!this._endDialogShown && !this.replayPlaying && (state.stats?.winner || state.stats?.endTime)) {
       this._endDialogShown = true;
+      this.autoArchiveReplay(state.stats);
       this.showEndGameDialog(state.stats);
     }
+  }
+
+  /** 推演结束自动归档回放，回收手动点击「保存回放」 */
+  autoArchiveReplay(stats) {
+    if (!stats) return;
+    const key = stats.endTime || stats.winner || 'finished';
+    if (this._lastArchivedEndTime === key) return;
+    this._lastArchivedEndTime = key;
+    const name = this.buildReplayName();
+    this._lastAutoReplayName = name;
+    this.send({ cmd: 'saveReplay', name });
+    this.addLog(`推演结束，已自动归档回放：${name}`, 'success');
+    Toast.success(`推演已结束，回放已自动归档`, {
+      action: { label: '查看回放', onClick: () => this.loadReplayByName(name) }
+    });
+  }
+
+  /** 生成规律命名的回放名 */
+  buildReplayName() {
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    return `推演_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  }
+
+  /** 退出回放时更新阶段并恢复编辑 */
+  exitReplaySession() {
+    this.clearSceneAfterReplay();
   }
 
   /**
@@ -558,13 +670,37 @@ class SimCombatApp {
     );
     configButtons.forEach(btn => { btn.disabled = locked; });
 
-    const workflow = document.getElementById('workflowSteps');
-    if (workflow) {
-      const steps = workflow.querySelectorAll('.workflow-step');
-      steps.forEach((step, index) => {
-        step.classList.toggle('done', locked && index < steps.length - 1);
-        step.classList.toggle('active', locked && index === steps.length - 1);
-      });
+    // 流程步骤由 WorkflowGuide 根据 AppState 实时渲染；这里只更新阶段说明横幅
+    this.updatePhaseBanner(isRunning, isReplay);
+  }
+
+  /**
+   * 阶段提示横幅：说明编辑控件为何被锁定，并给出一步到位的操作（暂停/退出回放）
+   */
+  updatePhaseBanner(isRunning, isReplay) {
+    const banner = document.getElementById('phaseBanner');
+    const text = document.getElementById('phaseBannerText');
+    const action = document.getElementById('phaseBannerAction');
+    if (!banner || !text || !action) return;
+
+    if (isReplay) {
+      banner.hidden = false;
+      banner.className = 'phase-banner replay';
+      text.textContent = '回放中：编辑与部署已锁定，使用底部回放条控制播放';
+      action.hidden = false;
+      action.textContent = '退出回放';
+      action.onclick = () => this.exitReplaySession();
+    } else if (isRunning) {
+      banner.hidden = false;
+      banner.className = 'phase-banner running';
+      text.textContent = '推演运行中：编辑与部署已锁定，可随时暂停或单步观察';
+      action.hidden = false;
+      action.textContent = '⏸ 暂停推演';
+      action.onclick = () => this.send({ cmd: 'stop' });
+    } else {
+      banner.hidden = true;
+      action.hidden = true;
+      action.onclick = null;
     }
   }
 
@@ -648,9 +784,9 @@ class SimCombatApp {
               <span>蓝军伤亡</span>
             </div>
           </div>
-          <p class="result-modal-tip">是否保存此次推演回放，便于后续回看？</p>
+          <p class="result-modal-tip">回放已自动归档，可随时在底部回放条回看。是否立即查看本次回放？</p>
           <div class="result-modal-actions">
-            <button id="btnSaveEndReplay" class="btn btn-primary">💾 保存回放</button>
+            <button id="btnSaveEndReplay" class="btn btn-primary">🎬 查看回放</button>
             <button id="btnKeepBattlefield" class="btn btn-secondary">🗺️ 留在战场</button>
             <button id="btnSkipEndReplay" class="btn btn-secondary">🧹 清理场景</button>
           </div>
@@ -669,18 +805,10 @@ class SimCombatApp {
       if (e.target.id === 'endGameModal') close();
     });
 
-    const saveReplay = () => {
-      const now = new Date();
-      const name = `推演_${now.getFullYear()}${(now.getMonth()+1).toString().padStart(2,'0')}${now.getDate().toString().padStart(2,'0')}_${now.getHours().toString().padStart(2,'0')}${now.getMinutes().toString().padStart(2,'0')}`;
-      this.send({ cmd: 'saveReplay', name });
-      this.addLog(`正在保存回放: ${name}`, 'info');
-    };
-
-    // 保存回放（保存后清理场景）
+    // 查看回放：读取自动归档的回放
     document.getElementById('btnSaveEndReplay')?.addEventListener('click', () => {
-      saveReplay();
       close();
-      this.cleanupAfterGame();
+      this.loadReplayByName(this._lastAutoReplayName);
     });
 
     // 只关闭弹窗，保留最终态势供查看
@@ -689,11 +817,25 @@ class SimCombatApp {
       this.addLog('已保留最终态势，可在地图上查看战果', 'info');
     });
 
-    // 不保存，直接清理场景
+    // 清理场景
     document.getElementById('btnSkipEndReplay')?.addEventListener('click', () => {
       close();
       this.cleanupAfterGame();
     });
+  }
+
+  /** 按名称加载并播放回放 */
+  loadReplayByName(name) {
+    if (!name) {
+      Toast.warning('暂无可播放的回放');
+      return;
+    }
+    if (!this.commandClient?.connected) {
+      Toast.warning('与服务器连接中断，请稍后重试');
+      return;
+    }
+    this.send({ cmd: 'loadReplay', name });
+    this.addLog(`正在加载并播放回放: ${name}`, 'info');
   }
 
   /**
@@ -817,46 +959,146 @@ class SimCombatApp {
   /**
    * 切换想定模板。模板只是初始化策略，不再区分仿真模式。
    */
+  /**
+   * 切换想定模板：单条 applyTemplate 命令完成 停演→清场→生成绑定地形→按地形适配部署→显示地形
+   */
   applyScenarioTemplate(template) {
-    this.scenarioTemplate = template;
-    this.simMode = template;
+    const tpl = template || 'blank';
+    this.scenarioTemplate = tpl;
+    this.simMode = tpl;
+
+    // 回放中切换模板先退出回放，避免阶段冲突
+    if (this.replayActive) this.exitReplaySession();
 
     this.attackAnimations?.clearAll?.();
-    if (this.replayActive) this.stopReplay();
-    this.send({ cmd: 'clearAllEntities' });
     this.installDefaultCoordinateFrame();
-    const terrainPreset = TEMPLATE_TERRAIN[template] || 'mixed';
+    this.airDuel?.cancelPick?.();
+    this.airDuel?.reset?.();
+
+    const terrainPreset = TEMPLATE_TERRAIN[tpl] || 'mixed';
     const terrainSelect = document.getElementById('terrainPreset');
     if (terrainSelect) terrainSelect.value = terrainPreset;
-    this.send({ cmd: 'setTerrainPreset', preset: terrainPreset });
-    if (template !== 'airduel') this.airDuel?.cancelPick?.();
+    const terrainCheck = document.getElementById('showTerrain');
+    if (terrainCheck) terrainCheck.checked = true;
+
+    const name = SCENARIO_TEMPLATE_NAMES[tpl] || tpl;
+    const scenario = PRESET_TEMPLATE_IDS.has(tpl) ? this.buildPresetScenario(tpl) : null;
+    this.send({
+      cmd: 'applyTemplate',
+      template: tpl,
+      templateName: name,
+      preset: terrainPreset,
+      scenario: scenario || undefined
+    });
+
+    this.store.set({
+      scenarioTemplate: tpl,
+      terrainPreset,
+      templateApplied: true,
+      terrainApplied: false,
+      orderIssued: false,
+      entities: []
+    });
 
     const modeHint = document.getElementById('modeHint');
-    if (PRESET_TEMPLATE_IDS.has(template)) {
-      const name = SCENARIO_TEMPLATE_NAMES[template] || template;
+    if (PRESET_TEMPLATE_IDS.has(tpl)) {
       if (modeHint) {
-        modeHint.innerHTML = `💡 ${name}：已加载预设兵力，可直接编辑或开始推演`;
+        modeHint.innerHTML = `💡 ${name}：已自动载入地形与预设兵力，可直接开始推演或继续添加单位`;
         modeHint.style.borderLeftColor = '#8B949E';
       }
-      this.loadPresetScenario(template);
-    } else if (template === 'airduel') {
+      this.addLog(`已应用想定：${name}（地形：${terrainPreset}）`, 'success');
+      Toast.success(`已载入「${name}」，地形与兵力已自动就绪`);
+    } else if (tpl === 'airduel') {
       if (modeHint) {
-        modeHint.innerHTML = '💡 空战对决：已进入红方起飞点点选；部署普通对象请回「想定」页';
+        modeHint.innerHTML = '💡 空战对决：已自动生成对称起飞点，可直接点击「开始格斗」';
         modeHint.style.borderLeftColor = '#8B949E';
       }
       document.querySelector('[data-tab="air"]')?.click();
-      this.airDuel?.reset?.();
-      this.airDuel?.togglePick?.('red');
-      this.addLog('已切换为「空战对决」想定，请点击地图确定红方起飞点', 'success');
+      setTimeout(() => this.airDuel?.autoDeploy?.(), 50);
+      this.addLog('已切换为「空战对决」想定，起飞点已自动对称布置', 'success');
+      Toast.success('已进入空战对决并自动布置红蓝起飞点');
     } else {
       if (modeHint) {
         modeHint.innerHTML = '💡 空白想定：画布已清空，选「部署对象」后即可添加；区域可后续调整';
         modeHint.style.borderLeftColor = '#8B949E';
       }
       this.addLog('已切换为「空白想定」，可从零部署', 'success');
+      Toast.info('已切换到空白想定，可开始部署单位');
     }
 
     this.updateControlsByState(false, false);
+  }
+
+  /**
+   * 新手引导卡的主操作分发
+   */
+  handleGuideAction(action) {
+    switch (action) {
+      case 'applyRecommendedTemplate': {
+        const sel = document.getElementById('scenarioTemplate');
+        if (sel) sel.value = 'skirmish';
+        this.applyScenarioTemplate('skirmish');
+        break;
+      }
+      case 'showTerrain': {
+        const check = document.getElementById('showTerrain');
+        if (check) {
+          check.checked = true;
+          check.dispatchEvent(new Event('change'));
+        }
+        Toast.info('已显示地形叠加，可直接查看高程与地形类型');
+        break;
+      }
+      case 'focusEditor': {
+        document.querySelector('[data-tab="scenario"]')?.click();
+        const modeSel = document.getElementById('editorMode');
+        if (modeSel) {
+          modeSel.value = 'addRed';
+          modeSel.dispatchEvent(new Event('change'));
+        }
+        Toast.info('已进入添加红军模式，点击地图即可放置单位');
+        break;
+      }
+      case 'startSimulation':
+        this.startSimulationFromUi();
+        break;
+      case 'startDuel':
+        document.querySelector('[data-tab="air"]')?.click();
+        this.airDuel?.startDuel?.();
+        break;
+      case 'airDuelAutoDeploy':
+        document.querySelector('[data-tab="air"]')?.click();
+        this.airDuel?.autoDeploy?.();
+        break;
+      case 'loadLatestReplay': {
+        const select = document.getElementById('savedReplays');
+        if (!select || select.options.length <= 1) {
+          Toast.warning('还没有已保存的回放，先完成一次推演即可自动归档');
+          return;
+        }
+        select.value = select.options[select.options.length - 1].value;
+        this.loadReplayByName(select.value);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  /** 开始推演前置校验（按钮与引导卡共用） */
+  startSimulationFromUi() {
+    if (!this.ensureCoordinateFrame()) {
+      this.addLog('⚠️ 坐标基准异常，请重新划定作战区域', 'warning');
+      Toast.warning('坐标基准异常，请先在「演习区域」重置区域');
+      return;
+    }
+    if (!this.state?.entities || this.state.entities.length === 0) {
+      this.addLog('⚠️ 请先添加至少一个作战对象', 'warning');
+      Toast.warning('请先部署至少一个作战单位，或选择一个预设想定');
+      return;
+    }
+    if (this.replayActive) this.exitReplaySession();
+    this.send({ cmd: 'start' });
   }
 
   bindEvents() {
@@ -865,16 +1107,11 @@ class SimCombatApp {
 
     // 控制按钮 - 添加模式检查
     document.getElementById('btnStart').addEventListener('click', () => {
-      // 统一坐标基准校验，不再区分演习/实战模式
-      if (!this.ensureCoordinateFrame()) {
-        this.addLog('⚠️ 坐标基准异常，请重新划定作战区域', 'warning');
+      if (this.state?.isRunning) {
+        this.send({ cmd: 'stop' });
         return;
       }
-      if (!this.state?.entities || this.state.entities.length === 0) {
-        this.addLog('⚠️ 请先添加至少一个作战对象', 'warning');
-        return;
-      }
-      this.send({ cmd: this.state?.isRunning ? 'stop' : 'start' });
+      this.startSimulationFromUi();
     });
 
     document.getElementById('btnStop').addEventListener('click', () => {
@@ -924,18 +1161,44 @@ class SimCombatApp {
         leftPanel.classList.toggle('collapsed');
         leftToggle.classList.toggle('collapsed');
         leftToggle.textContent = leftPanel.classList.contains('collapsed') ? '▶' : '◀';
-        // 触发地图resize
-        setTimeout(() => this.map2d.map.invalidateSize(), 300);
+        // 触发地图与 3D 视图 resize
+        setTimeout(() => {
+          this.map2d?.map?.invalidateSize?.();
+          this.view3d?.resize?.();
+        }, 300);
       });
     }
 
-    if (rightToggle && rightPanel) {
-      rightToggle.addEventListener('click', () => {
-        rightPanel.classList.toggle('collapsed');
-        rightToggle.classList.toggle('collapsed');
-        rightToggle.textContent = rightPanel.classList.contains('collapsed') ? '◀' : '▶';
-        // 触发地图resize
-        setTimeout(() => this.map2d.map.invalidateSize(), 300);
+    // 右侧态势监视面板：固定实时摘要 + 拖拽浮动 / 收起展开 / 缩放 / 停靠记忆
+    const mainContainer = document.querySelector('.main-container');
+    if (rightPanel && mainContainer && window.SituationPanel) {
+      this.situationPanel = new SituationPanel({
+        panel: rightPanel,
+        container: mainContainer,
+        bounds: document.querySelector('.viewer-container'),
+        handle: document.getElementById('rightPanelDragHandle'),
+        body: document.getElementById('rightPanelBody'),
+        floatBtn: document.getElementById('btnRightFloat'),
+        minimizeBtn: document.getElementById('btnRightMinimize'),
+        resizeHandle: document.getElementById('rightPanelResize'),
+        railToggle: rightToggle,
+        onLayoutChange: () => {
+          this.map2d?.map?.invalidateSize?.();
+          this.view3d?.resize?.();
+        }
+      });
+    }
+
+    // 右侧面板内的小模块：独立浮动、停靠、收起展开与“收成一列”
+    const rightPanelBody = document.getElementById('rightPanelBody');
+    if (rightPanelBody && mainContainer && window.DockableModules) {
+      this.dockableModules = new DockableModules({
+        panel: rightPanel,
+        body: rightPanelBody,
+        container: mainContainer,
+        bounds: document.querySelector('.viewer-container'),
+        railBtn: document.getElementById('btnModulesColumn'),
+        expandBtn: document.getElementById('btnModulesExpand')
       });
     }
 
@@ -991,6 +1254,13 @@ class SimCombatApp {
     document.getElementById('showTerrain')?.addEventListener('change', (e) => {
       this.map2d.showTerrainOverlay(e.target.checked);
       this.view3d?.setTerrainVisible?.(e.target.checked);
+      this.store.set({ terrainApplied: e.target.checked });
+    });
+    document.getElementById('terrainStyle')?.addEventListener('change', () => {
+      this._applyTerrainStyleTo3D();
+    });
+    document.getElementById('showContours')?.addEventListener('change', () => {
+      this._applyTerrainStyleTo3D();
     });
 
     // 底图切换：默认空白平面；关闭在线地图后仍可在空白/离线网格间切换
@@ -1076,18 +1346,22 @@ class SimCombatApp {
     });
 
     document.getElementById('replaySlider')?.addEventListener('input', (e) => {
-      this.replayIndex = parseInt(e.target.value);
-      this.updateReplayFrame();
+      const idx = parseInt(e.target.value);
+      if (this.replayController) this.replayController.seek(idx);
+      else {
+        this.replayIndex = idx;
+        this.updateReplayFrame();
+      }
     });
 
     document.getElementById('replayClose')?.addEventListener('click', () => {
-      // 关闭回放条即结束回放并清理场景
-      this.clearSceneAfterReplay();
+      this.exitReplaySession();
     });
 
     // 回放速率控制
     document.getElementById('replaySpeed')?.addEventListener('change', (e) => {
-      this.replaySpeed = parseFloat(e.target.value);
+      this.replaySpeed = parseFloat(e.target.value) || 1;
+      this.replayController?.setSpeed(this.replaySpeed);
       this.addLog(`回放速率调整为 ${this.replaySpeed}x`, 'info');
     });
   }
@@ -1127,12 +1401,12 @@ class SimCombatApp {
     if (sel && entity.id) sel.value = entity.id;
     this.showEntityInfo(entity, this.getDuelParty(entity, this.state?.duel));
 
-    // 点击时打开悬浮详情窗口
+    // 点击时打开悬浮详情窗口；统一走场景注册表同步 2D/3D 选中态
     const layer = this.map2d.entityLayers.get(entity.id);
     if (layer) {
       layer.openPopup();
     }
-    this.map2d.highlightEntity(entity.id);
+    this.sceneRegistry.select(entity.id, { openPopup: false });
   }
 
   startReplay(name) {
@@ -1187,14 +1461,25 @@ class SimCombatApp {
 
     this.addLog(`开始${replayTitle}`, 'info');
 
-    // 清除之前的 interval
-    if (this.replayInterval) {
-      clearTimeout(this.replayInterval);
+    // 交给回放控制器推进时间轴
+    if (this.replayController) {
+      this.replayController.load({ frames: this.replay, speed: this.replaySpeed });
+    } else {
+      this.playReplayFrame();
     }
+  }
 
-    // 开始播放
-    const initialDelay = 200 / this.replaySpeed;
-    this.replayInterval = setTimeout(() => this.playReplayFrame(), initialDelay);
+  /** 无 ReplayController 时的兼容逐帧推进 */
+  playReplayFrame() {
+    if (!this.replay || this.replay.length === 0) return;
+    if (this.replayIndex < this.replay.length - 1) {
+      this.replayIndex += 1;
+      this.updateReplayFrame();
+      this.replayInterval = setTimeout(() => this.playReplayFrame(), 200 / (this.replaySpeed || 1));
+    } else {
+      this.replayPlaying = false;
+      this.handleReplayFinished();
+    }
   }
 
   /**
@@ -1229,23 +1514,34 @@ class SimCombatApp {
   }
 
   /**
-   * 回放的单帧推进：抽成方法，暂停后可从当前帧继续播放（原来暂停就再也放不动）
+   * 回放控制器状态变化 → 同步回放条与本地状态
    */
-  playReplayFrame() {
-    if (!this.replayPlaying || !this.replay) return;
+  onReplayStateChange(s) {
+    this.replayPlaying = s.playing;
+    this.replayActive = s.active;
+    this.store.set({
+      replayActive: s.active,
+      replayPlaying: s.playing,
+      replayIndex: s.index,
+      replayTotal: s.total
+    });
 
-    if (this.replayIndex < this.replay.length - 1) {
-      this.replayIndex++;
-      this.updateReplayFrame();
-      const delay = 200 / (this.replaySpeed || 1);
-      this.replayInterval = setTimeout(() => this.playReplayFrame(), delay);
-      return;
+    const transport = document.getElementById('replayTransport');
+    if (transport) transport.hidden = !s.active;
+    const playBtn = document.getElementById('replayPlay');
+    if (playBtn) playBtn.textContent = s.playing ? '⏸' : '▶';
+    const slider = document.getElementById('replaySlider');
+    if (slider && s.active) {
+      slider.max = Math.max(0, s.total - 1);
+      slider.value = s.index;
     }
+  }
 
-    // 回放结束
-    this.replayPlaying = false;
-    const btn = document.getElementById('replayPlay');
-    if (btn) btn.textContent = '▶';
+  /**
+   * 回放播放结束：更新状态、展示结果并清理特效
+   */
+  handleReplayFinished() {
+    if (!this.replayActive) return;
     const statusText = document.getElementById('statusText');
     if (statusText) {
       statusText.textContent = '回放结束';
@@ -1272,16 +1568,27 @@ class SimCombatApp {
   toggleReplay() {
     if (!this.replay || this.replay.length === 0) return;
 
+    if (this.replayController) {
+      this.replayController.toggle();
+      const playing = this.replayController.playing;
+      const btn = document.getElementById('replayPlay');
+      if (btn) btn.textContent = playing ? '⏸' : '▶';
+      const statusText = document.getElementById('statusText');
+      if (statusText) {
+        statusText.textContent = playing ? '回放中' : '回放暂停';
+        statusText.className = playing ? 'badge running' : 'badge stopped';
+      }
+      return;
+    }
+
     this.replayPlaying = !this.replayPlaying;
     const btn = document.getElementById('replayPlay');
     if (btn) btn.textContent = this.replayPlaying ? '⏸' : '▶';
 
     if (this.replayPlaying) {
-      // 若已播到最后一帧，从头开始
       if (this.replayIndex >= this.replay.length - 1) {
         this.replayIndex = 0;
       }
-      if (this.replayInterval) clearTimeout(this.replayInterval);
       this.replayInterval = setTimeout(() => this.playReplayFrame(), 200 / (this.replaySpeed || 1));
       const statusText = document.getElementById('statusText');
       if (statusText) {
@@ -1298,10 +1605,13 @@ class SimCombatApp {
     }
   }
 
+  /** 兼容旧调用：只暂停播放，不退出回放会话 */
   stopReplay() {
-    this.replayPlaying = false;
-    if (this.replayInterval) {
-      clearTimeout(this.replayInterval);
+    if (this.replayController) {
+      this.replayController.pause();
+    } else {
+      this.replayPlaying = false;
+      if (this.replayInterval) clearTimeout(this.replayInterval);
     }
   }
 
@@ -1530,9 +1840,14 @@ class SimCombatApp {
   }
 
   send(data) {
+    if (this.commandClient) {
+      return this.commandClient.send(data);
+    }
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(data));
+      return true;
     }
+    return false;
   }
 
   showEntityInfo(entity, party = null) {
@@ -1552,71 +1867,38 @@ class SimCombatApp {
       targetInfo = `发现 ${entity.detectedContacts} 个目标`;
     }
 
+    const statusClass = entity.status === 'attacking' ? '#ff6b6b' : entity.status === 'moving' ? '#4dabf7' : '#51cf66';
     container.innerHTML = `
-      <div class="entity-info" style="font-size: 12px;">
-        <div class="entity-header ${entity.side}" style="display:flex; justify-content:space-between; padding:6px 10px; background:${entity.side === 'red' ? 'rgba(218,54,51,0.22)' : 'rgba(31,111,235,0.22)'}; border-radius:4px; margin-bottom:10px; border:1px solid ${entity.side === 'red' ? '#ff6b6b' : '#4dabf7'};">
-          <span style="font-weight:bold;">${entity.name || entity.id}</span>
-          <span style="opacity:0.8;">${entity.equipmentType}</span>
+      <div class="entity-info">
+        <div class="entity-header ${entity.side}">
+          <span class="entity-name">${entity.name || entity.id}</span>
+          <span class="entity-type">${entity.equipmentType}</span>
         </div>
-
-        <!-- 实时作战状态 -->
-        <div style="margin-bottom:12px; padding:8px; background:#0d1117; border-radius:4px;">
-          <div style="color:#8B949E; font-weight:bold; margin-bottom:6px;">⚔️ 当前动作</div>
-          <div style="display:grid; grid-template-columns:auto 1fr; gap:4px 8px;">
-            <span style="color:#888;">状态:</span>
-            <span style="color:${entity.status === 'attacking' ? '#ff6b6b' : entity.status === 'moving' ? '#4dabf7' : '#51cf66'};">${statusText}</span>
-
-            <span style="color:#888;">速度:</span>
-            <span>${speedKmh} km/h</span>
-
-            <span style="color:#888;">航向:</span>
-            <span>${Math.round(entity.heading || 0)}°</span>
-
-            <span style="color:#888;">位置:</span>
-            <span>(${Math.round(entity.x)}, ${Math.round(entity.y)})</span>
-
-            <span style="color:#888;">高度:</span>
-            <span>${Math.round(entity.z || 0)}m</span>
-          </div>
+        <div class="hp-bar">
+          <span class="hp-fill" style="width:${hpPercent}%; background:${hpPercent > 50 ? '#28a745' : hpPercent > 25 ? '#ffc107' : '#dc3545'};"></span>
+          <span class="hp-text">${Math.round(entity.hp || 0)}/${maxHp}</span>
         </div>
-
+        <div class="entity-metrics">
+          <div class="metric"><span class="metric-label">状态</span><span class="metric-value" style="color:${statusClass};">${statusText}</span></div>
+          <div class="metric"><span class="metric-label">速度</span><span class="metric-value">${speedKmh} km/h</span></div>
+          <div class="metric"><span class="metric-label">航向</span><span class="metric-value">${Math.round(entity.heading || 0)}°</span></div>
+          <div class="metric"><span class="metric-label">高度</span><span class="metric-value">${Math.round(entity.z || 0)}m</span></div>
+          <div class="metric wide"><span class="metric-label">位置</span><span class="metric-value">(${Math.round(entity.x)}, ${Math.round(entity.y)})</span></div>
+          <div class="metric"><span class="metric-label">火力</span><span class="metric-value">射程 ${entity.range || '-'}m · 伤害 ${entity.damage || '-'}</span></div>
+          <div class="metric"><span class="metric-label">侦察</span><span class="metric-value" style="color:${entity.detectedContacts > 0 ? '#ff6b6b' : '#888'};">视野 ${entity.vision || '-'}m · ${targetInfo}</span></div>
+        </div>
         ${party ? `
-        <!-- 空战机动与挂载（仅空战对决时有数据） -->
-        <div style="margin-bottom:12px; padding:8px; background:#0d1117; border-radius:4px;">
-          <div style="color:#58a6ff; font-weight:bold; margin-bottom:6px;">✈️ 空战状态</div>
-          <div style="display:grid; grid-template-columns:auto 1fr; gap:4px 8px;">
-            <span style="color:#888;">当前机动:</span>
-            <span style="color:#8B949E;">${party.maneuverLabel || '机动中'}${party.alive === false ? '（已击落）' : ''}</span>
-            <span style="color:#888;">空空导弹:</span><span>${party.missiles ?? '-'} 枚</span>
-            <span style="color:#888;">干扰弹:</span><span>${party.flares ?? '-'} 枚</span>
-            <span style="color:#888;">俯仰/滚转:</span>
-            <span>${Math.round(party.pitch ?? entity.pitch ?? 0)}° / ${Math.round(party.roll ?? entity.roll ?? 0)}°</span>
-            <span style="color:#888;">锁定告警:</span>
-            <span style="color:${party.lockedBy ? '#ff6b6b' : '#888'};">
-              ${party.lockedBy ? `⚠️ 被 ${party.incomingCount || 1} 枚导弹锁定` : '无'}
-            </span>
-          </div>
+        <div class="entity-party">
+          <div class="party-title">✈️ 空战状态</div>
+          <span class="p-label">当前机动</span>
+          <span style="color:#8B949E;">${party.maneuverLabel || '机动中'}${party.alive === false ? '（已击落）' : ''}</span>
+          <span class="p-label">导弹 / 干扰弹</span>
+          <span>${party.missiles ?? '-'} 枚 / ${party.flares ?? '-'} 枚</span>
+          <span class="p-label">俯仰 / 滚转</span>
+          <span>${Math.round(party.pitch ?? entity.pitch ?? 0)}° / ${Math.round(party.roll ?? entity.roll ?? 0)}°</span>
+          <span class="p-label">锁定告警</span>
+          <span style="color:${party.lockedBy ? '#ff6b6b' : '#888'};">${party.lockedBy ? `⚠️ 被 ${party.incomingCount || 1} 枚导弹锁定` : '无'}</span>
         </div>` : ''}
-
-        <!-- 火力与探测 -->
-        <div style="margin-bottom:12px; padding:8px; background:#0d1117; border-radius:4px;">
-          <div style="color:#ff6b6b; font-weight:bold; margin-bottom:6px;">🎯 火力与探测</div>
-          <div style="display:grid; grid-template-columns:auto 1fr; gap:4px 8px;">
-            <span style="color:#888;">射程:</span><span>${entity.range || '-'}m</span>
-            <span style="color:#888;">伤害:</span><span>${entity.damage || '-'}</span>
-            <span style="color:#888;">视野:</span><span>${entity.vision || '-'}m</span>
-            <span style="color:#888;">探测目标:</span><span style="color:${entity.detectedContacts > 0 ? '#ff6b6b' : '#888'};">${targetInfo}</span>
-          </div>
-        </div>
-
-        <!-- 生命值 -->
-        <div style="padding:8px; background:#0d1117; border-radius:4px;">
-          <div style="color:#51cf66; font-weight:bold; margin-bottom:6px;">❤️ 生命值</div>
-          <div class="hp-bar" style="position:relative; height:18px; background:#30363d; border-radius:3px; overflow:hidden;">
-            <span class="hp-fill" style="position:absolute; height:100%; width:${hpPercent}%; background:${hpPercent > 50 ? '#28a745' : hpPercent > 25 ? '#ffc107' : '#dc3545'}; transition:width 0.3s;"></span>
-            <span class="hp-text" style="position:absolute; top:0; left:0; right:0; text-align:center; font-size:10px; line-height:18px; color:#fff; text-shadow:0 0 2px #000;">${Math.round(entity.hp || 0)}/${maxHp}</span>
-          </div>
-        </div>
       </div>
     `;
   }
@@ -1907,6 +2189,7 @@ class SimCombatApp {
     const el = document.getElementById('connection');
     el.className = `connection-status ${status}`;
     el.textContent = { connected: '已连接', connecting: '连接中...', disconnected: '未连接' }[status];
+    this.store?.set({ connection: status });
   }
 
   // ========== AI智能配置 ==========
@@ -1985,11 +2268,21 @@ class SimCombatApp {
 
   // ========== 回放管理 ==========
   initReplayManager() {
+    // 回放时间轴控制器：只负责帧推进，画面渲染由 main.js 回调完成
+    if (typeof ReplayController !== 'undefined') {
+      this.replayController = new ReplayController({
+        onFrame: (index) => {
+          this.replayIndex = index;
+          this.updateReplayFrame();
+        },
+        onFinish: () => this.handleReplayFinished(),
+        onStateChange: (s) => this.onReplayStateChange(s)
+      });
+    }
+
     // 保存当前推演为回放（自动生成名称）
     document.getElementById('btnSaveReplay')?.addEventListener('click', () => {
-      // 自动生成名称：推演_年月日_时分
-      const now = new Date();
-      const name = `推演_${now.getFullYear()}${(now.getMonth()+1).toString().padStart(2,'0')}${now.getDate().toString().padStart(2,'0')}_${now.getHours().toString().padStart(2,'0')}${now.getMinutes().toString().padStart(2,'0')}`;
+      const name = this.buildReplayName();
       this.send({ cmd: 'saveReplay', name });
       this.addLog(`正在保存回放: ${name}`, 'info');
     });
@@ -1999,10 +2292,10 @@ class SimCombatApp {
       const select = document.getElementById('savedReplays');
       const name = select?.value;
       if (name) {
-        this.send({ cmd: 'loadReplay', name });
-        this.addLog(`正在加载并播放回放: ${name}`, 'info');
+        this.loadReplayByName(name);
       } else {
         this.addLog('请先选择要加载的回放', 'warning');
+        Toast.warning('请先在回放下拉框选择一条已保存的回放');
       }
     });
 
@@ -2205,8 +2498,8 @@ class SimCombatApp {
 
   }
 
-  // 加载预设想定
-  loadPresetScenario(presetType) {
+  // 构建预设想定（兵力原始坐标，服务端会按绑定地形自动适配）
+  buildPresetScenario(presetType) {
     const presets = {
       skirmish: {
         name: '遭遇战（近距离）',
@@ -2299,7 +2592,12 @@ class SimCombatApp {
       }
     };
 
-    const scenario = presets[presetType];
+    return presets[presetType] || null;
+  }
+
+  // 兼容旧入口：仅加载兵力，不重建地形（模板切换请使用 applyScenarioTemplate）
+  loadPresetScenario(presetType) {
+    const scenario = this.buildPresetScenario(presetType);
     if (scenario) {
       this.send({ cmd: 'loadScenario', scenario });
       this.addLog(`已加载预设想定: ${scenario.name}`, 'success');
@@ -2377,13 +2675,9 @@ class SimCombatApp {
    * 空战航迹/导弹/双机标签、起飞点标记、攻击动画、3D 特效以及演习区域
    */
   clearAllEntities() {
-    // 回放中会不断重绘实体，先停止回放
+    // 回放中会不断重绘实体，先退出回放（恢复编辑阶段）
     if (this.replayPlaying || this.replayActive) {
-      this.stopReplay();
-      this.replayActive = false;
-      this.replay = null;
-      const replayBar = document.getElementById('replayBar');
-      if (replayBar) replayBar.style.display = 'none';
+      this.exitReplaySession();
     }
 
     // 停止推演并让服务器清空实体（服务端同时重置统计与对决状态并广播新状态）
@@ -2433,45 +2727,45 @@ class SimCombatApp {
   /**
    * 回放结束后清空场景
    */
+  /**
+   * 退出回放并回到编辑：通知服务端退出回放阶段，保留服务端当前战场状态
+   */
   clearSceneAfterReplay() {
-    // 停止回放
+    // 先结束回放会话，允许后续 state 广播正常渲染
+    this.replayController?.stop();
     this.stopReplay();
 
-    // 清除攻击动画
+    // 清除攻击动画与回放画面
     if (this.attackAnimations) {
       this.attackAnimations.clearAll();
     }
-
-    // 清空地图上的实体与 3D 空战特效
-    this.map2d.clear();
+    this.map2d?.clear();
     if (this.view3d) this.view3d.clearEffects();
 
-    // 清空状态
-    this.state = null;
     this.replay = null;
     this.replayActive = false;
+    this.replayPlaying = false;
     this.replayInitialScene = null;
     this.replayFinalResult = null;
-    this.updateControlsByState(false, false);
+
+    // 关闭回放播放控件（保留常驻回放入口）
+    const transport = document.getElementById('replayTransport');
+    if (transport) transport.hidden = true;
+
+    this.store.set({
+      replayActive: false,
+      replayPlaying: false,
+      replayIndex: 0,
+      replayTotal: 0
+    });
+
+    // 通知服务端退出回放阶段；服务端会广播当前编辑态状态供恢复画面
+    this.send({ cmd: 'replayExit' });
+    this.updateControlsByState(!!this.state?.isRunning, false);
     this.resetUnitStatusPanel();
+    if (this.statsPanel) this.statsPanel.reset();
 
-    // 关闭回放控制条
-    const replayBar = document.getElementById('replayBar');
-    if (replayBar) replayBar.style.display = 'none';
-
-    // 重置UI
-    document.getElementById('simTime').textContent = '0s';
-    document.getElementById('entityCount').textContent = '0';
-    document.getElementById('redUnits').textContent = '0';
-    document.getElementById('blueUnits').textContent = '0';
-    if (this.statsPanel) {
-      this.statsPanel.reset();
-    }
-
-    // 通知服务器清空实体（避免影响下次推演）
-    this.send({ cmd: 'clearAllEntities' });
-
-    this.addLog('回放结束，场景已清空', 'info');
+    this.addLog('已退出回放，返回编辑', 'info');
   }
 
   // 保存想定
@@ -2497,10 +2791,6 @@ class SimCombatApp {
     a.download = `scenario_${Date.now()}.json`;
     a.click();
     this.addLog('想定已保存', 'success');
-  }
-
-  minimapRender() {
-    // 可在需要时实现
   }
 
   // ========== 单位实时状态面板（红蓝方切换） ==========

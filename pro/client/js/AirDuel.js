@@ -232,9 +232,13 @@ class AirDuel {
   // ====== 开始 / 结束 ======
 
   startDuel() {
+    // 未手动点选时自动对称布置，减少一次必须操作
     if (!this.positions.red || !this.positions.blue) {
-      alert('请先点选红方与蓝方战机的起飞位置（或点击「对称自动布置」）');
-      return;
+      this.autoDeploy();
+      if (!this.positions.red || !this.positions.blue) {
+        this.setHint('⚠️ 未找到可用起飞点，请在「想定」页重置区域后重试');
+        return;
+      }
     }
 
     const altitude = Number(this.el.altitude?.value || 5000);

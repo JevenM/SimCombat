@@ -532,30 +532,40 @@ const DEFAULT_AIR_COMBAT = {
   minSpeedMs: 60, maxSpeedMs: 250, flares: 0
 };
 
-// 装备视觉资源描述：3D 模型、缩放、材质与 LOD 预留
+// LOD 分级：第 0 级为原模型，900/2800 为相机距离（场景单位，与 View3D 米制坐标一致）
+function buildLod(model, near = 900, far = 2800) {
+  const stem = model.replace(/\.glb$/i, '');
+  return [
+    { model, distance: 0 },
+    { model: `${stem}_lod1.glb`, distance: near },
+    { model: `${stem}_lod2.glb`, distance: far }
+  ];
+}
+
+// 装备视觉资源描述：3D 模型、缩放、材质与 LOD 分级
 const EquipmentVisuals = {
-  infantry:      { model: 'soldier.glb',   scale: 2,    materials: {}, lod: [], mountPoints: {} },
-  tank:          { model: 'tank.glb',      scale: 4.2,  materials: {}, lod: [], mountPoints: {} },
-  apc:           { model: 'apc.glb',       scale: 3.8,  materials: {}, lod: [], mountPoints: {} },
-  artillery:     { model: 'tank.glb',      scale: 3.2,  materials: {}, lod: [], mountPoints: {} },
-  air_defense:   { model: 'apc.glb',       scale: 3.4,  materials: {}, lod: [], mountPoints: {} },
-  mlrs:          { model: 'tank.glb',      scale: 3.6,  materials: {}, lod: [], mountPoints: {} },
-  radar:         { model: 'apc.glb',       scale: 2.8,  materials: {}, lod: [], mountPoints: {} },
-  supply:        { model: 'apc.glb',       scale: 3.6,  materials: {}, lod: [], mountPoints: {} },
-  command:       { model: 'apc.glb',       scale: 3.4,  materials: {}, lod: [], mountPoints: {} },
-  jamming:       { model: 'apc.glb',       scale: 3.2,  materials: {}, lod: [], mountPoints: {} },
-  fighter:       { model: 'fighter.glb',   scale: 8,    materials: {}, lod: [], mountPoints: {} },
-  fighter_heavy: { model: 'fighter.glb',   scale: 8.8,  materials: {}, lod: [], mountPoints: {} },
-  fighter_light: { model: 'fighter.glb',   scale: 7.2,  materials: {}, lod: [], mountPoints: {} },
-  bomber:        { model: 'fighter.glb',   scale: 10,   materials: {}, lod: [], mountPoints: {} },
-  helicopter:    { model: 'helicopter.glb',scale: 7,    materials: {}, lod: [], mountPoints: {} },
-  uav:           { model: 'fighter.glb',   scale: 3.5,  materials: {}, lod: [], mountPoints: {} },
-  awacs:         { model: 'fighter.glb',   scale: 12,   materials: {}, lod: [], mountPoints: {} },
-  destroyer:     { model: 'ship.glb',      scale: 40,   materials: {}, lod: [], mountPoints: {} },
-  frigate:       { model: 'ship.glb',      scale: 36,   materials: {}, lod: [], mountPoints: {} },
-  carrier:       { model: 'ship.glb',      scale: 70,   materials: {}, lod: [], mountPoints: {} },
-  landing_ship:  { model: 'ship.glb',      scale: 44,   materials: {}, lod: [], mountPoints: {} },
-  submarine:     { model: 'ship.glb',      scale: 32,   materials: {}, lod: [], mountPoints: {} }
+  infantry:      { model: 'soldier.glb',   scale: 2,    materials: {}, lod: buildLod('soldier.glb'),   mountPoints: {} },
+  tank:          { model: 'tank.glb',      scale: 4.2,  materials: {}, lod: buildLod('tank.glb'),      mountPoints: {} },
+  apc:           { model: 'apc.glb',       scale: 3.8,  materials: {}, lod: buildLod('apc.glb'),       mountPoints: {} },
+  artillery:     { model: 'tank.glb',      scale: 3.2,  materials: {}, lod: buildLod('tank.glb'),      mountPoints: {} },
+  air_defense:   { model: 'apc.glb',       scale: 3.4,  materials: {}, lod: buildLod('apc.glb'),       mountPoints: {} },
+  mlrs:          { model: 'tank.glb',      scale: 3.6,  materials: {}, lod: buildLod('tank.glb'),      mountPoints: {} },
+  radar:         { model: 'apc.glb',       scale: 2.8,  materials: {}, lod: buildLod('apc.glb'),       mountPoints: {} },
+  supply:        { model: 'apc.glb',       scale: 3.6,  materials: {}, lod: buildLod('apc.glb'),       mountPoints: {} },
+  command:       { model: 'apc.glb',       scale: 3.4,  materials: {}, lod: buildLod('apc.glb'),       mountPoints: {} },
+  jamming:       { model: 'apc.glb',       scale: 3.2,  materials: {}, lod: buildLod('apc.glb'),       mountPoints: {} },
+  fighter:       { model: 'fighter.glb',   scale: 8,    materials: {}, lod: buildLod('fighter.glb'),   mountPoints: {} },
+  fighter_heavy: { model: 'fighter.glb',   scale: 8.8,  materials: {}, lod: buildLod('fighter.glb'),   mountPoints: {} },
+  fighter_light: { model: 'fighter.glb',   scale: 7.2,  materials: {}, lod: buildLod('fighter.glb'),   mountPoints: {} },
+  bomber:        { model: 'fighter.glb',   scale: 10,   materials: {}, lod: buildLod('fighter.glb'),   mountPoints: {} },
+  helicopter:    { model: 'helicopter.glb',scale: 7,    materials: {}, lod: buildLod('helicopter.glb'), mountPoints: {} },
+  uav:           { model: 'fighter.glb',   scale: 3.5,  materials: {}, lod: buildLod('fighter.glb'),   mountPoints: {} },
+  awacs:         { model: 'fighter.glb',   scale: 12,   materials: {}, lod: buildLod('fighter.glb'),   mountPoints: {} },
+  destroyer:     { model: 'ship.glb',      scale: 40,   materials: {}, lod: buildLod('ship.glb'),      mountPoints: {} },
+  frigate:       { model: 'ship.glb',      scale: 36,   materials: {}, lod: buildLod('ship.glb'),      mountPoints: {} },
+  carrier:       { model: 'ship.glb',      scale: 70,   materials: {}, lod: buildLod('ship.glb'),      mountPoints: {} },
+  landing_ship:  { model: 'ship.glb',      scale: 44,   materials: {}, lod: buildLod('ship.glb'),      mountPoints: {} },
+  submarine:     { model: 'ship.glb',      scale: 32,   materials: {}, lod: buildLod('ship.glb'),      mountPoints: {} }
 };
 
 for (const [key, visual] of Object.entries(EquipmentVisuals)) {

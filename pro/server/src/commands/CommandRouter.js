@@ -1,10 +1,16 @@
 /**
- * CommandRouter - WebSocket 命令格式与阶段校验
- * 保留原命令名，渐进替换 server.js 中的巨型 switch。
+ * CommandRouter - WebSocket 命令格式、阶段门禁与参数校验
+ * 声明式 PHASE_RULES 取代散落的 isRunning 判断；保留全部旧命令名与扁平字段。
  */
+
+const ALL_PHASES = ['editing', 'running', 'replay', 'finished'];
+const EDITING_PHASES = ['editing', 'finished'];
+const LIVE_PHASES = ['editing', 'running', 'finished'];
+const REPLAY_PHASES = ['replay', 'editing'];
 
 const KNOWN_COMMANDS = new Set([
   'start', 'stop', 'step', 'init', 'loadScenario',
+  'applyTemplate', 'resetSession',
   'startDuel', 'stopDuel', 'setDuelStyle', 'setDuelPolicy',
   'rlStatus', 'rlTrain',
   'createEntity', 'removeEntity', 'moveEntity',
@@ -12,28 +18,93 @@ const KNOWN_COMMANDS = new Set([
   'setSmartAI', 'setAITacticalStyle', 'setAIAggression', 'setAIFormation',
   'setLearningEnabled', 'getLearningReport', 'getEntityDetails',
   'setEntityPath', 'setEntityAI',
-  'saveReplay', 'listReplays', 'loadReplay', 'deleteReplay', 'replay',
-  'getTerrain', 'setTerrainPreset', 'reset', 'loadSampleScenario', 'clearAllEntities'
+  'saveReplay', 'listReplays', 'loadReplay', 'deleteReplay', 'replay', 'replayExit',
+  'getTerrain', 'getState', 'setTerrainPreset', 'reset', 'loadSampleScenario', 'clearAllEntities'
 ]);
 
-// 推演运行中禁止的编辑/破坏性命令
+// 编辑期独占命令（运行中禁止）
 const EDITING_COMMANDS = new Set([
-  'init', 'loadScenario', 'createEntity', 'removeEntity', 'moveEntity',
-  'setEntityPath', 'setEntityAI', 'setTerrainPreset', 'reset', 'loadSampleScenario',
-  'clearAllEntities', 'startDuel', 'stopDuel'
+  'init', 'loadScenario', 'applyTemplate', 'createEntity', 'removeEntity', 'moveEntity',
+  'setEntityPath', 'setEntityAI', 'setTerrainPreset', 'reset', 'resetSession',
+  'loadSampleScenario', 'clearAllEntities', 'stopDuel'
 ]);
+
+const TERRAIN_PRESETS = ['mixed', 'plain', 'mountain', 'urban', 'desert'];
+
+/**
+ * 声明式阶段门禁：命令 -> 允许执行的阶段
+ */
+const PHASE_RULES = {
+  // 编辑/结束态独占
+  init: EDITING_PHASES,
+  loadScenario: EDITING_PHASES,
+  applyTemplate: EDITING_PHASES,
+  createEntity: EDITING_PHASES,
+  removeEntity: EDITING_PHASES,
+  moveEntity: EDITING_PHASES,
+  setEntityPath: EDITING_PHASES,
+  setEntityAI: EDITING_PHASES,
+  setTerrainPreset: EDITING_PHASES,
+  reset: EDITING_PHASES,
+  resetSession: EDITING_PHASES,
+  loadSampleScenario: EDITING_PHASES,
+  clearAllEntities: EDITING_PHASES,
+  stopDuel: LIVE_PHASES,
+
+  // 推演控制（start 在回放态会自动退出回放）
+  start: ALL_PHASES,
+  stop: ALL_PHASES,
+  step: LIVE_PHASES,
+
+  // 运行中指挥与配置
+  commandMove: LIVE_PHASES,
+  commandAttack: LIVE_PHASES,
+  commandHold: LIVE_PHASES,
+  setSmartAI: LIVE_PHASES,
+  setAITacticalStyle: LIVE_PHASES,
+  setAIAggression: LIVE_PHASES,
+  setAIFormation: LIVE_PHASES,
+  setLearningEnabled: LIVE_PHASES,
+  setDuelStyle: LIVE_PHASES,
+  setDuelPolicy: LIVE_PHASES,
+  startDuel: LIVE_PHASES,
+
+  // 查询与回放管理
+  rlStatus: ALL_PHASES,
+  rlTrain: ALL_PHASES,
+  getLearningReport: LIVE_PHASES,
+  getEntityDetails: LIVE_PHASES,
+  saveReplay: LIVE_PHASES,
+  listReplays: ALL_PHASES,
+  loadReplay: REPLAY_PHASES,
+  deleteReplay: LIVE_PHASES,
+  replay: LIVE_PHASES,
+  replayExit: REPLAY_PHASES,
+  getTerrain: ALL_PHASES,
+  getState: ALL_PHASES
+};
 
 function fail(message) {
   return { ok: false, error: message };
 }
 
 function isFiniteNumber(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+    return false;
+  }
   return Number.isFinite(Number(value));
+}
+
+function getPhaseOf(sim) {
+  if (sim?.phaseState) return sim.phaseState.get();
+  if (sim?.isRunning) return 'running';
+  if (sim?.stats && (sim.stats.winner || sim.stats.endTime)) return 'finished';
+  return 'editing';
 }
 
 /**
  * 校验命令
- * @param {object} data 客户端消息
+ * @param {object} data 客户端消息（兼容扁平字段与 payload）
  * @param {object} sim 当前仿真实例（用于阶段校验）
  */
 function validateCommand(data, sim) {
@@ -43,30 +114,38 @@ function validateCommand(data, sim) {
   if (!KNOWN_COMMANDS.has(data.cmd)) {
     return fail(`未知命令: ${data.cmd}`);
   }
-  if (sim && sim.isRunning && EDITING_COMMANDS.has(data.cmd)) {
-    return fail('推演运行中禁止编辑或重置，请先暂停');
+
+  const phase = getPhaseOf(sim);
+  const allowed = PHASE_RULES[data.cmd] || ALL_PHASES;
+  if (!allowed.includes(phase)) {
+    if (phase === 'running' && EDITING_COMMANDS.has(data.cmd)) {
+      return fail('推演运行中禁止编辑或重置，请先暂停');
+    }
+    if (phase === 'replay') {
+      return fail('回放中不可执行该命令，请先退出回放');
+    }
+    return fail(`当前阶段不允许执行 ${data.cmd}（当前: ${phase}）`);
   }
 
   switch (data.cmd) {
     case 'createEntity':
       if (!data.config || typeof data.config !== 'object') return fail('缺少实体配置');
-      if (!data.config.side || !data.config.equipmentType) return fail('实体配置缺少 side 或 equipmentType');
+      if (!['red', 'blue'].includes(data.config.side)) return fail('实体阵营必须为 red 或 blue');
+      if (!data.config.equipmentType) return fail('实体配置缺少 equipmentType');
       if (!isFiniteNumber(data.config.x) || !isFiniteNumber(data.config.y)) return fail('实体坐标无效');
       break;
     case 'removeEntity':
-    case 'moveEntity':
     case 'getEntityDetails':
     case 'setEntityAI':
       if (!data.entityId) return fail('缺少 entityId');
       break;
     case 'moveEntity':
-    case 'commandMove':
-      if (!isFiniteNumber(data.x ?? data.targetX) || !isFiniteNumber(data.y ?? data.targetY)) {
-        return fail('坐标必须为有限数值');
-      }
+      if (!data.entityId) return fail('缺少 entityId');
+      if (!isFiniteNumber(data.x) || !isFiniteNumber(data.y)) return fail('坐标必须为有限数值');
       break;
     case 'commandMove':
       if (!data.entityId) return fail('缺少 entityId');
+      if (!isFiniteNumber(data.targetX) || !isFiniteNumber(data.targetY)) return fail('坐标必须为有限数值');
       break;
     case 'commandAttack':
       if (!data.entityId || !data.targetId) return fail('缺少 entityId 或 targetId');
@@ -74,34 +153,53 @@ function validateCommand(data, sim) {
     case 'commandHold':
       if (!data.entityId) return fail('缺少 entityId');
       break;
+    case 'setEntityPath':
+      if (!data.entityId || !Array.isArray(data.path) || data.path.length < 2) {
+        return fail('缺少 entityId 或有效路径（至少 2 个航点）');
+      }
+      break;
+    case 'setAITacticalStyle':
+      if (!data.style) return fail('缺少战术风格');
+      if (data.aggression !== undefined && (!isFiniteNumber(data.aggression) || data.aggression < 0 || data.aggression > 100)) {
+        return fail('激进程度必须为 0 到 100');
+      }
+      break;
+    case 'setDuelStyle':
+      if (!data.style) return fail('缺少空战风格');
+      break;
     case 'loadReplay':
     case 'deleteReplay':
-      if (!data.name) return fail('缺少回放名称');
-      break;
     case 'saveReplay':
       if (!data.name) return fail('缺少回放名称');
       break;
     case 'rlTrain': {
       const episodes = Number(data.episodes || 100);
-      if (!Number.isInteger(episodes) || episodes < 1 || episodes > 10000) {
-        return fail('训练回合数必须在 1 到 10000 之间');
+      if (!Number.isInteger(episodes) || episodes < 1 || episodes > 2000) {
+        return fail('训练回合数必须在 1 到 2000 之间');
       }
       break;
     }
-    case 'setTerrainPreset': {
-      const allowed = ['mixed', 'plain', 'mountain', 'urban', 'desert'];
-      if (!allowed.includes(data.preset)) return fail('未知地形预设');
+    case 'setTerrainPreset':
+    case 'applyTemplate': {
+      if (data.terrain !== undefined && !TERRAIN_PRESETS.includes(data.terrain)) return fail('未知地形预设');
+      if (data.preset !== undefined && !TERRAIN_PRESETS.includes(data.preset)) return fail('未知地形预设');
+      if (data.cmd === 'applyTemplate' && !data.template && !data.scenario) return fail('缺少想定模板');
       break;
     }
     default:
       break;
   }
 
-  return { ok: true };
+  return { ok: true, phase };
 }
 
 module.exports = {
+  ALL_PHASES,
+  EDITING_PHASES,
+  LIVE_PHASES,
+  REPLAY_PHASES,
   KNOWN_COMMANDS,
   EDITING_COMMANDS,
+  PHASE_RULES,
   validateCommand
 };

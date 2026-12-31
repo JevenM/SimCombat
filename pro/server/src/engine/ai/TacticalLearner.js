@@ -8,7 +8,8 @@
  */
 
 class TacticalLearner {
-  constructor() {
+  constructor(world = null) {
+    this.world = world;
     // 经验回放池
     this.experienceBuffer = [];
     this.maxBufferSize = 1000;
@@ -36,6 +37,10 @@ class TacticalLearner {
     };
   }
 
+  _health(entity) {
+    return this.world ? this.world.getHealth(entity) : entity;
+  }
+
   /**
    * 根据学习到的策略选择目标
    * @param {Object} entity - 攻击者
@@ -47,8 +52,10 @@ class TacticalLearner {
     if (!targets || targets.length === 0) return null;
 
     const w = this.policyWeights;
+    const entityHp = this._health(entity);
     const scoredTargets = targets.map(target => {
       let score = 0;
+      const targetHp = this._health(target.entity);
 
       // 1. 距离评分（越近越好）
       const distScore = 1 - (target.distance / entity.range);
@@ -56,17 +63,17 @@ class TacticalLearner {
 
       // 2. 威胁评分（敌方火力/血量比）
       const threatScore = Math.min(1, (target.entity.damage || 10) /
-        Math.max(1, target.entity.hp) / 10);
+        Math.max(1, targetHp.hp) / 10);
       score += threatScore * w.threatWeight;
 
       // 3. 击杀潜力（我能多快击杀它）
       const myDmg = (entity.damage || 10) * (entity.fireRate || 1) * entity.accuracy;
-      const killPotential = Math.min(1, myDmg / Math.max(1, target.entity.hp));
+      const killPotential = Math.min(1, myDmg / Math.max(1, targetHp.hp));
       score += killPotential * w.killPotentialWeight;
 
       // 4. 生存能力（攻击后我能生存多久）
       const enemyDmg = (target.entity.damage || 10) * (target.entity.fireRate || 1);
-      const timeToDie = entity.hp / Math.max(1, enemyDmg);
+      const timeToDie = entityHp.hp / Math.max(1, enemyDmg);
       const survivalScore = Math.min(1, timeToDie / 30); // 30秒为基准
       score += survivalScore * w.survivabilityWeight;
 

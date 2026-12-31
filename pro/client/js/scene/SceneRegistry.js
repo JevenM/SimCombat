@@ -19,8 +19,12 @@ class SceneRegistry {
     for (const adapter of this.scenes.values()) adapter.sync(entities, options);
   }
 
-  select(entityId) {
-    for (const adapter of this.scenes.values()) adapter.select(entityId);
+  select(entityId, options = {}) {
+    for (const adapter of this.scenes.values()) adapter.select(entityId, options);
+  }
+
+  focus(entity) {
+    for (const adapter of this.scenes.values()) adapter.focus(entity);
   }
 
   clear() {

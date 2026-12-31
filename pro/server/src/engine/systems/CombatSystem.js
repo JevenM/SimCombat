@@ -6,21 +6,34 @@ const { isAirEntity } = require('../../data/equipment/Database');
 const { angleDiff } = require('./FlightModel');
 
 class CombatSystem {
-  constructor(terrain) {
+  constructor(terrain, world = null) {
     this.terrain = terrain;
+    this.world = world;
     this.combatLog = [];
+  }
+
+  _transform(entity) {
+    return this.world ? this.world.getTransform(entity) : entity;
+  }
+
+  _health(entity) {
+    return this.world ? this.world.getHealth(entity) : entity;
   }
 
   // 视距攻击（直接射击）
   resolveDirectFire(attacker, target, dt) {
-    if (target.hp <= 0 || attacker.hp <= 0) return null;
+    const attackerTf = this._transform(attacker);
+    const targetTf = this._transform(target);
+    const attackerHp = this._health(attacker);
+    const targetHp = this._health(target);
+    if (targetHp.hp <= 0 || attackerHp.hp <= 0) return null;
 
-    const dist = Math.hypot(target.x - attacker.x, target.y - attacker.y);
+    const dist = Math.hypot(targetTf.x - attackerTf.x, targetTf.y - attackerTf.y);
     if (dist > attacker.range) return null;
 
     // 检查视线
     const los = this.terrain.hasLineOfSight(
-      attacker.x, attacker.y, target.x, target.y,
+      attackerTf.x, attackerTf.y, targetTf.x, targetTf.y,
       attacker.height, target.height
     );
     if (!los) return null;
@@ -32,7 +45,7 @@ class CombatSystem {
     }
 
     // 视线因子
-    const visFactor = this.terrain.getVisibilityFactor(attacker.x, attacker.y, target.x, target.y);
+    const visFactor = this.terrain.getVisibilityFactor(attackerTf.x, attackerTf.y, targetTf.x, targetTf.y);
 
     // 射程衰减
     const rangeFactor = Math.max(0.3, 1 - (dist / attacker.range) * 0.5);
@@ -44,7 +57,7 @@ class CombatSystem {
                   (1 - (target.evasion || 0));
 
     // 地形隐蔽
-    const targetTerrain = this.terrain.getTerrainParams(target.x, target.y);
+    const targetTerrain = this.terrain.getTerrainParams(targetTf.x, targetTf.y);
     hitProb *= (1 - targetTerrain.cover * 0.5);
 
     // 机动类型对命中影响
@@ -64,8 +77,8 @@ class CombatSystem {
 
     if (hit && penetrated) {
       damage = attacker.damage * (0.8 + Math.random() * 0.4);
-      target.hp -= damage;
-      if (target.hp < 0) target.hp = 0;
+      targetHp.hp -= damage;
+      if (targetHp.hp < 0) targetHp.hp = 0;
     }
 
     const result = {
@@ -94,21 +107,26 @@ class CombatSystem {
    * @returns {Object|null} { distance, ataDeg, hit, damage, hitProb }
    */
   resolveCannon(attacker, target, damageScale = 1) {
-    if (!attacker.airCombat || !target || target.hp <= 0 || attacker.hp <= 0) return null;
+    if (!attacker.airCombat || !target) return null;
+    const attackerTf = this._transform(attacker);
+    const targetTf = this._transform(target);
+    const attackerHp = this._health(attacker);
+    const targetHp = this._health(target);
+    if (targetHp.hp <= 0 || attackerHp.hp <= 0) return null;
 
     const spec = attacker.airCombat.cannon || { range: 1000, coneDeg: 10, damage: 60, fireRate: 5, accuracy: 0.7 };
     if (attacker.fireCooldown > 0) return null;
 
-    const dist = Math.hypot(target.x - attacker.x, target.y - attacker.y);
+    const dist = Math.hypot(targetTf.x - attackerTf.x, targetTf.y - attackerTf.y);
     if (dist > spec.range) return null;
 
     // 机头指向与瞄准线的夹角（ATA）
-    const bearing = Math.atan2(target.y - attacker.y, target.x - attacker.x) * 180 / Math.PI;
-    const ataDeg = Math.abs(angleDiff(attacker.heading, bearing));
+    const bearing = Math.atan2(targetTf.y - attackerTf.y, targetTf.x - attackerTf.x) * 180 / Math.PI;
+    const ataDeg = Math.abs(angleDiff(attackerTf.heading, bearing));
     if (ataDeg > spec.coneDeg) return null;
 
     // 高度差过大也难以构成有效射击
-    const altGap = Math.abs((target.z || 0) - (attacker.z || 0));
+    const altGap = Math.abs((targetTf.z || 0) - (attackerTf.z || 0));
     if (altGap > 1200) return null;
 
     attacker.fireCooldown = 1 / (spec.fireRate || 5);
@@ -127,8 +145,8 @@ class CombatSystem {
       let dmg = spec.damage * damageScale * (0.8 + Math.random() * 0.4);
       if (Math.random() < 0.12) dmg *= 1.8; // 关键部位命中
       damage = dmg;
-      target.hp = Math.max(0, target.hp - damage);
-      if (target.hp <= 0) target.status = 'destroyed';
+      targetHp.hp = Math.max(0, targetHp.hp - damage);
+      if (targetHp.hp <= 0) target.status = 'destroyed';
     }
 
     this.combatLog.push({
@@ -154,9 +172,11 @@ class CombatSystem {
 
   // 间瞄攻击（火炮、导弹）
   resolveIndirectFire(attacker, targetPos, dt) {
-    if (attacker.hp <= 0 || !attacker.indirect) return null;
+    const attackerHp = this._health(attacker);
+    const attackerTf = this._transform(attacker);
+    if (attackerHp.hp <= 0 || !attacker.indirect) return null;
 
-    const dist = Math.hypot(targetPos.x - attacker.x, targetPos.y - attacker.y);
+    const dist = Math.hypot(targetPos.x - attackerTf.x, targetPos.y - attackerTf.y);
     if (dist > attacker.range) return null;
 
     if (attacker.fireCooldown > 0) {
@@ -189,8 +209,11 @@ class CombatSystem {
   // 空空/空地导弹攻击
   resolveMissileAttack(missile, target, dt) {
     if (!missile.isMissile) return null;
+    const targetTf = this._transform(target);
+    const targetHp = this._health(target);
+    const missileTf = this._transform(missile);
 
-    const dist = Math.hypot(target.x - missile.x, target.y - missile.y);
+    const dist = Math.hypot(targetTf.x - missileTf.x, targetTf.y - missileTf.y);
 
     // 导弹制导
     if (dist < 10) {
@@ -199,9 +222,9 @@ class CombatSystem {
       const hit = Math.random() < hitProb;
 
       if (hit) {
-        target.hp -= missile.damage;
-        if (target.hp < 0) target.hp = 0;
-        missile.hp = 0; // 导弹消耗
+        targetHp.hp -= missile.damage;
+        if (targetHp.hp < 0) targetHp.hp = 0;
+        missileTf.hp = 0; // 导弹消耗
       }
 
       return { hit, damage: hit ? missile.damage : 0 };
@@ -209,21 +232,23 @@ class CombatSystem {
 
     // 继续追踪
     const speed = missile.speed * dt;
-    const dx = target.x - missile.x;
-    const dy = target.y - missile.y;
+    const dx = targetTf.x - missileTf.x;
+    const dy = targetTf.y - missileTf.y;
     const dir = Math.atan2(dy, dx);
 
-    missile.x += Math.cos(dir) * speed;
-    missile.y += Math.sin(dir) * speed;
+    missileTf.x += Math.cos(dir) * speed;
+    missileTf.y += Math.sin(dir) * speed;
 
     return { tracking: true };
   }
 
   // 电子攻击（干扰）
   resolveECM(attacker, target, dt) {
-    if (!attacker.ecm || target.hp <= 0) return null;
+    const attackerTf = this._transform(attacker);
+    const targetTf = this._transform(target);
+    if (!attacker.ecm || this._health(target).hp <= 0) return null;
 
-    const dist = Math.hypot(target.x - attacker.x, target.y - attacker.y);
+    const dist = Math.hypot(targetTf.x - attackerTf.x, targetTf.y - attackerTf.y);
     if (dist > (attacker.ecmRange || 300)) return null;
 
     // 应用干扰效果：首次干扰时保存原始属性，避免重复衰减

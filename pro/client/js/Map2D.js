@@ -1190,6 +1190,14 @@ class Map2D {
     }
   }
 
+  /** 将地图视野移动到指定实体并高亮（SceneAdapter 统一接口） */
+  focusEntity(entity) {
+    if (!entity || !this.map) return;
+    const geo = this.simToGeo(entity.x, entity.y);
+    this.map.panTo([geo.lat, geo.lng], { animate: true, duration: 0.4 });
+    this.highlightEntity(entity.id, false);
+  }
+
   /**
    * 清空地图上的全部动态图层：单位标记（兵力/战机/人员）、射程圈、视野圈、
    * 雷达圈、攻击线、单位路径、空战航迹/导弹/双机标签
@@ -1770,5 +1778,14 @@ class Map2D {
       this.map.removeLayer(path.markers);
     }
     this.pathLayers.clear();
+  }
+
+  /** 销毁地图与动态图层（SceneAdapter.dispose 接口） */
+  dispose() {
+    this.clear();
+    if (this.map) {
+      this.map.remove();
+      this.map = null;
+    }
   }
 }

@@ -26,12 +26,21 @@ function angleDiff(target, current) {
 }
 
 class FlightModel {
-  constructor(terrain) {
+  constructor(terrain, world = null) {
     this.terrain = terrain;
+    this.world = world;
     // 距离边界多远开始自动回转
     this.boundaryMargin = 600;
     // 最低飞行高度（避免钻地）
     this.groundClearance = 300;
+  }
+
+  _transform(entity) {
+    return this.world ? this.world.getTransform(entity) : entity;
+  }
+
+  _health(entity) {
+    return this.world ? this.world.getHealth(entity) : entity;
   }
 
   /**
@@ -40,6 +49,7 @@ class FlightModel {
    */
   initEntity(entity) {
     const ac = entity.airCombat || DEFAULT_AIR_COMBAT;
+    const tf = this._transform(entity);
 
     entity.airCombat = ac;
     entity.category = 'air';
@@ -51,11 +61,11 @@ class FlightModel {
     }
 
     // 高度
-    const ground = this.terrain ? this.terrain.getElevation(entity.x, entity.y) : 0;
-    if (!entity.z || entity.z <= 0) {
-      entity.z = Math.max((entity.height || 5000) + ground, this.groundClearance);
+    const ground = this.terrain ? this.terrain.getElevation(tf.x, tf.y) : 0;
+    if (!tf.z || tf.z <= 0) {
+      tf.z = Math.max((entity.height || 5000) + ground, this.groundClearance);
     }
-    entity.targetAltitude = entity.targetAltitude ?? entity.z;
+    entity.targetAltitude = entity.targetAltitude ?? tf.z;
 
     // 弹药与干扰弹
     entity.missileCount = entity.missileCount ?? ac.missile.count;
@@ -69,9 +79,9 @@ class FlightModel {
     entity.roll = entity.roll || 0;
 
     // 速度向量（供现有状态输出与 UI 复用）
-    const rad = (entity.heading || 0) * Math.PI / 180;
-    entity.vx = Math.cos(rad) * entity.speedMs;
-    entity.vy = Math.sin(rad) * entity.speedMs;
+    const rad = (tf.heading || 0) * Math.PI / 180;
+    tf.vx = Math.cos(rad) * entity.speedMs;
+    tf.vy = Math.sin(rad) * entity.speedMs;
   }
 
   getParams(entity) {
@@ -113,11 +123,12 @@ class FlightModel {
     const margin = this.boundaryMargin;
     const w = this.terrain.width;
     const h = this.terrain.height;
+    const tf = this._transform(entity);
     const ratios = {
-      west: entity.x / margin,
-      east: (w - entity.x) / margin,
-      south: entity.y / margin,
-      north: (h - entity.y) / margin
+      west: tf.x / margin,
+      east: (w - tf.x) / margin,
+      south: tf.y / margin,
+      north: (h - tf.y) / margin
     };
 
     // 找出最先触发的方向（比值越小越靠近）
@@ -144,7 +155,9 @@ class FlightModel {
    * @param {number} dt - 子步长（秒）
    */
   update(entity, cmd, dt) {
-    if (entity.hp <= 0) return;
+    const hp = this._health(entity);
+    if (hp.hp <= 0) return;
+    const tf = this._transform(entity);
 
     const ac = this.getParams(entity);
     const minV = ac.minSpeedMs || 120;
@@ -153,23 +166,23 @@ class FlightModel {
     let v = entity.speedMs ?? maxV * 0.7;
 
     // ---- 1. 航向：按最大转弯率逼近期望航向 ----
-    const desiredHeading = this.applyBoundary(entity, cmd.desiredHeading ?? entity.heading);
+    const desiredHeading = this.applyBoundary(entity, cmd.desiredHeading ?? tf.heading);
     const rate = this.maxTurnRateDeg(entity, v);
-    const diff = angleDiff(desiredHeading, entity.heading);
+    const diff = angleDiff(desiredHeading, tf.heading);
     const maxTurn = rate * dt;
     const turn = clamp(diff, -maxTurn, maxTurn);
-    entity.heading = norm360(entity.heading + turn);
+    tf.heading = norm360(tf.heading + turn);
 
     // 盘旋强度（0~1），剧烈盘旋会大量掉速
     const turnLoad = Math.abs(turn) / Math.max(0.0001, maxTurn);
 
     // ---- 2. 高度：按爬升率逼近期望高度 ----
     const climbRate = ac.climbRate || 150;
-    const desiredAlt = clamp(cmd.desiredAltitude ?? entity.targetAltitude ?? entity.z,
+    const desiredAlt = clamp(cmd.desiredAltitude ?? entity.targetAltitude ?? tf.z,
       Math.max(this.groundClearance, 200), entity.maxAltitude || 20000);
-    const altDiff = desiredAlt - entity.z;
+    const altDiff = desiredAlt - tf.z;
     const dz = clamp(altDiff, -climbRate * dt, climbRate * dt);
-    entity.z = clamp(entity.z + dz, Math.max(this.groundClearance, 200), entity.maxAltitude || 20000);
+    tf.z = clamp(tf.z + dz, Math.max(this.groundClearance, 200), entity.maxAltitude || 20000);
     entity.targetAltitude = desiredAlt;
 
     // ---- 3. 速度：油门加速 - 盘旋阻力 - 爬升能量消耗 ----
@@ -184,11 +197,11 @@ class FlightModel {
     entity.speedMs = v;
 
     // ---- 4. 位移 ----
-    const rad = entity.heading * Math.PI / 180;
-    entity.vx = Math.cos(rad) * v;
-    entity.vy = Math.sin(rad) * v;
-    entity.x = clamp(entity.x + entity.vx * dt, 0, this.terrain.width);
-    entity.y = clamp(entity.y + entity.vy * dt, 0, this.terrain.height);
+    const rad = tf.heading * Math.PI / 180;
+    tf.vx = Math.cos(rad) * v;
+    tf.vy = Math.sin(rad) * v;
+    tf.x = clamp(tf.x + tf.vx * dt, 0, this.terrain.width);
+    tf.y = clamp(tf.y + tf.vy * dt, 0, this.terrain.height);
 
     // ---- 5. 姿态（供 3D 视图渲染俯仰/滚转） ----
     const bankScale = cmd.evasive ? 1.15 : 1;

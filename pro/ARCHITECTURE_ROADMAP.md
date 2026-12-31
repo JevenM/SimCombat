@@ -2,6 +2,18 @@
 
 > 配套文档：`REVIEW_FINDINGS.md`。本路线按风险从低到高分为三阶段，保持现有 Node.js + Express + WebSocket + Leaflet + Three.js 技术栈作为基线，不引入 React 或大型构建链。
 
+## 当前实施状态（流程与引导优化）
+
+- **已落地**：`server/src/engine/PhaseState.js` 显式阶段机；`server/src/commands/` 声明式门禁 + 领域分发 + 统一 `commandResult`；`applyTemplate` / `resetSession` / `replayExit` 组合命令；状态广播移除逐格 `terrainType`，地形改为独立 `terrain` 消息与 `terrainVersion`。
+- **已落地**：`client/js/core/` 下 `EventBus / AppState / CommandClient / Toast / ReplayController / WorkflowGuide`；五步流程引导卡、阶段锁定横幅、页面级 Toast、常驻回放时间轴、推演结束自动归档回放、空战自动布置与 RL 一键训练启用。
+- **已落地（本轮）**：`StateBroadcaster` 实体级差分广播 `stateDelta`（新增/变化/移除 + 周期全量回退 + 结构剧变回退 + 地形变更强制全量），客户端增量合并与 `getState` 补发；`SceneAdapter/SceneRegistry` 扩展 `focus` 与 `dispose`，`Map2D/View3D` 实现聚焦与资源释放；`ModelLibrary` 支持描述符多级 LOD、失败级别跳过与实例材质独立释放；清理 `Minimap.js` / `CesiumViewer.js` 空实现、未使用的 `TacticalAI` 实例化与 `body-parser` 依赖。
+- **已落地（第五轮）**：装备视觉描述符归一化与初始连接下发 `equipment`，GLB 加载完成后自动替换降级几何体；`TerrainStyler` 提供坡度/高程/类型着色、光照晕渲与 Marching Squares 等高线，顶部新增「地形样式」「等高线」控件；广播复用 `step()` 状态、按负载字节选择全量/差分、未变化 `trails/missiles` 省略、`sendFullState` 不再污染全局基线、客户端 `seq` 校验与回放帧复用；`World` 引入 Transform/Health 兼容组件访问器并移除损坏的 `/api/save`、`/api/load` 与 `exportState`。
+- **已落地（第六轮）**：右侧态势面板改为固定头部实时摘要 + 可滚动内容区，新增 `core/SituationPanel.js` 支持拖拽浮动到主画面上方、角落缩放、收起/展开、停靠复位与布局记忆；停靠态收起为右上角摘要卡片；左侧配置栏结构保持稳定，仅同步 3D 视图 resize；修复 `View3D.dispose()` 未停止 `requestAnimationFrame` 导致刷新时控制台连续报错的问题。用无头浏览器真实页面验证了浮动、拖拽、缩放、持久化、实时摘要同步、GLB 模型替换与 3D 坡度/等高线。
+- **已落地（第七轮）**：新增 `engine/BroadcastScheduler.js`，支持 `SIM_BROADCAST_INTERVAL_MS` 降频、空闲 tick 合并、战斗事件累积去重，命令/结束帧/空战对决即时发送（默认仍为每 tick 广播）；`World` 增加 `getTransform/getHealth` 解析，`MovementSystem / PerceptionSystem / CombatSystem` 已改为直接读写 Transform/Health 组件并补齐对比测试；新增装备视觉资产校验测试（`visual.model` 与 `lod` 文件存在性）。
+- **已落地（第八轮）**：ECS 收尾：`SmartTacticalAI / TacticalLearner / BehaviorTree / AirCombatSystem / FlightModel / MissileSystem / AirCombatAI / BFMTrainer / Simulation / 命令处理器` 全部改为通过 `World.getTransform/getHealth` 读写组件（空战事件与导弹/航迹等普通对象保持原语义），删除确认无引用的废弃 `TacticalAI.js`，实体访问器保留为长期兼容层；新增 `core/DockableModules.js`，右侧面板小模块支持独立浮动、停靠、收起/展开、缩放，工具栏支持“收成一列 / 展开全部”，模块状态独立记忆。
+- **已落地（第九轮）**：右侧面板「实时态势」「推演结论」从战损统计拆出为独立模块，现在共 6 个可停靠小模块；单位状态改为紧凑指标格、战损卡片与图表压缩高度、节流提示缩短为单行；`GLTFLoader.js` 从 three r128 官方仓库本地化到 `client/vendor/` 并接入 CDN 兜底；新增零依赖 `server/scripts/build-model-lod.js`，为 6 个基础 GLB 生成两级低模（约 50% / 18% 三角面，文件保持贴图与材质），`EquipmentVisuals` 接入三级 LOD（0 / 900 / 2800）。
+- **待继续**：代码侧暂无阻塞项；如后续替换更高精度美术模型，放入 `client/assets/models/` 后执行 `npm run build:lod` 重新生成低模即可。
+
 ---
 
 ## 一、目标架构
@@ -152,7 +164,9 @@ interface SceneAdapter {
 
 ### 1. 渐进式 ECS
 
-将实体拆为组件快照：`Transform / Health / Mobility / Combat / Perception / AI / Visual`，系统按组件查询；先兼容现有 `serializeEntity`，再逐步迁移 system。
+目标是将实体拆为组件：`Transform / Health / Mobility / Combat / Perception / AI / Visual`，系统按组件查询。
+
+当前进度：`server/src/engine/ecs/World.js` 将 `Transform(x/y/z/heading/vx/vy)` 与 `Health(hp/maxHp)` 设为权威组件，实体对象上保留自有可枚举访问器作为长期兼容 facade，保证外部调用、`serializeEntity`、`getState` 输出不变。服务端系统已全部改为通过 `world.getTransform/getHealth` 直接读写组件（空战链、智能 AI、行为树、BFMTrainer、Simulation 与命令处理器；导弹、落点、航迹、接触副本等未挂接对象自动回退为自身）。
 
 ### 2. 清理
 

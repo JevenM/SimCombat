@@ -23,6 +23,14 @@ class BFMTrainer {
     this.cancelRequested = false;
   }
 
+  _health(sim, entity) {
+    return sim?.world ? sim.world.getHealth(entity) : entity;
+  }
+
+  _transform(sim, entity) {
+    return sim?.world ? sim.world.getTransform(entity) : entity;
+  }
+
   /**
    * @param {Object} options - { episodes, reset, onProgress }
    */
@@ -126,7 +134,7 @@ class BFMTrainer {
         steps++;
         for (const self of sim.entities) {
           const foe = sim.entities.find(e => e !== self);
-          if (!foe || self.hp <= 0) continue;
+          if (!foe || this._health(sim, self).hp <= 0) continue;
           const maneuver = self.bfmManeuver;
           if (!ACTIONS.includes(maneuver)) continue;   // 专家机动不在 RL 动作空间时跳过
           const key = policy.encode(
@@ -221,8 +229,8 @@ class BFMTrainer {
       action: self.__rlAction,
       isRL: self.duelPolicy === 'rl',
       sit: this.situation(ai, self, foe),
-      hp: self.hp,
-      foeHp: foe.hp,
+      hp: this._health(sim, self).hp,
+      foeHp: this._health(sim, foe).hp,
       outOfBounds: this.outOfBounds(sim, self)
     });
     return { red: mk(red, blue), blue: mk(blue, red) };
@@ -235,8 +243,9 @@ class BFMTrainer {
 
   hasIncoming(sim, self) {
     const list = sim.airCombat.missiles.getIncoming(self.id) || [];
+    const tf = this._transform(sim, self);
     return list.some(m => {
-      const t = Math.hypot(m.x - self.x, m.y - self.y) / Math.max(100, m.speed);
+      const t = Math.hypot(m.x - tf.x, m.y - tf.y) / Math.max(100, m.speed);
       return t < 5;
     });
   }
@@ -245,7 +254,8 @@ class BFMTrainer {
     const w = sim.terrain?.width || 10000;
     const h = sim.terrain?.height || 10000;
     const m = 200;
-    return self.x < m || self.y < m || self.x > w - m || self.y > h - m;
+    const tf = this._transform(sim, self);
+    return tf.x < m || tf.y < m || tf.x > w - m || tf.y > h - m;
   }
 
   /** 我方视角的单步奖励 */

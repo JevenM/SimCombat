@@ -17,9 +17,10 @@ class AirCombatSystem {
   constructor(terrain, combatResolver, config = {}) {
     this.terrain = terrain;
     this.combat = combatResolver; // CombatSystem（裁决解算复用）
-    this.flight = new FlightModel(terrain);
-    this.missiles = new MissileSystem(terrain, config.damageScale ?? 0.3);
-    this.ai = new AirCombatAI(terrain);
+    this.world = config.world || combatResolver?.world || null;
+    this.flight = new FlightModel(terrain, this.world);
+    this.missiles = new MissileSystem(terrain, config.damageScale ?? 0.3, this.world);
+    this.ai = new AirCombatAI(terrain, this.world);
 
     this.subSteps = config.subSteps || 10;          // 每仿真秒的子步数
     this.duelMaxSec = config.duelMaxSec || 300;     // 单场对决上限（秒）
@@ -32,6 +33,14 @@ class AirCombatSystem {
     this.ended = null;        // { winner, reason }
     this.style = 'balanced';
     this.policy = 'rule';     // rule | hybrid | rl
+  }
+
+  _transform(entity) {
+    return this.world ? this.world.getTransform(entity) : entity;
+  }
+
+  _health(entity) {
+    return this.world ? this.world.getHealth(entity) : entity;
   }
 
   /**
@@ -53,7 +62,8 @@ class AirCombatSystem {
       e.status = 'patrolling';
       e.bfmState = 'cruise';
       e.bfmManeuver = 'patrol';
-      this.trails.set(e.id, [[Math.round(e.x), Math.round(e.y), Math.round(e.z || 0)]]);
+      const tf = this._transform(e);
+      this.trails.set(e.id, [[Math.round(tf.x), Math.round(tf.y), Math.round(tf.z || 0)]]);
     }
   }
 
@@ -86,9 +96,11 @@ class AirCombatSystem {
   pickTarget(entity, entities) {
     let best = null;
     let bestScore = -Infinity;
+    const entityTf = this._transform(entity);
     for (const other of entities) {
-      if (other.hp <= 0 || other.side === entity.side) continue;
-      const dist = Math.hypot(other.x - entity.x, other.y - entity.y);
+      if (this._health(other).hp <= 0 || other.side === entity.side) continue;
+      const otherTf = this._transform(other);
+      const dist = Math.hypot(otherTf.x - entityTf.x, otherTf.y - entityTf.y);
       const score = (isAirEntity(other) ? 100000 : 0) - dist;
       if (score > bestScore) {
         bestScore = score;
@@ -114,7 +126,7 @@ class AirCombatSystem {
     }
 
     for (let s = 0; s < this.subSteps && !this.ended; s++) {
-      const airEntities = entities.filter(e => e.hp > 0 && isAirEntity(e));
+      const airEntities = entities.filter(e => this._health(e).hp > 0 && isAirEntity(e));
 
       // ---- 1. 决策 + 武器 ----
       const commands = new Map();
@@ -135,7 +147,7 @@ class AirCombatSystem {
       // ---- 2. 飞行积分 ----
       for (const entity of airEntities) {
         const cmd = commands.get(entity.id);
-        if (!cmd || entity.hp <= 0) continue;
+        if (!cmd || this._health(entity).hp <= 0) continue;
         this.flight.update(entity, cmd, subDt);
         this.recordTrail(entity);
       }
@@ -149,7 +161,7 @@ class AirCombatSystem {
       this.elapsed += subDt;
 
       // ---- 4. 结束判定 ----
-      const survivors = airEntities.filter(e => e.hp > 0);
+      const survivors = airEntities.filter(e => this._health(e).hp > 0);
       const sidesAlive = new Set(survivors.map(e => e.side));
       if (survivors.length <= 1 && sidesAlive.size <= 1 && airEntities.length > 0) {
         this.ended = {
@@ -207,7 +219,7 @@ class AirCombatSystem {
       });
     }
 
-    if (!target || target.hp <= 0) return;
+    if (!target || this._health(target).hp <= 0) return;
 
     // 航炮（射速很高，未命中事件每仿真步最多上报一次，避免日志/动画刷屏）
     if (cmd.fireCannon && (entity.fireCooldown || 0) <= 0) {
@@ -231,12 +243,14 @@ class AirCombatSystem {
       const missile = this.missiles.launch(entity, target);
       if (missile) {
         entity.missileReload = entity.airCombat?.missile?.reloadSec || 3;
+        const entityTf = this._transform(entity);
+        const targetTf = this._transform(target);
         events.push({
           kind: 'missile_launch',
           attacker: entity,
           target,
           missile,
-          distance: Math.round(Math.hypot(target.x - entity.x, target.y - entity.y))
+          distance: Math.round(Math.hypot(targetTf.x - entityTf.x, targetTf.y - entityTf.y))
         });
       }
     }
@@ -244,6 +258,10 @@ class AirCombatSystem {
 
   convertMissileResult(result, events) {
     const { outcome, missile, target, damage } = result;
+    const targetTf = target ? this._transform(target) : null;
+    const distance = targetTf
+      ? Math.round(Math.hypot(targetTf.x - missile.x, targetTf.y - missile.y))
+      : 0;
     switch (outcome) {
       case 'hit':
         events.push({
@@ -252,7 +270,7 @@ class AirCombatSystem {
           target,
           damage,
           hit: true,
-          distance: Math.round(Math.hypot(target.x - missile.x, target.y - missile.y))
+          distance
         });
         break;
       case 'miss':
@@ -264,7 +282,7 @@ class AirCombatSystem {
           reason: outcome === 'decoyed' ? 'flare' : 'evaded',
           hit: false,
           damage: 0,
-          distance: Math.round(Math.hypot(target.x - missile.x, target.y - missile.y))
+          distance
         });
         break;
       case 'expired':
@@ -290,7 +308,10 @@ class AirCombatSystem {
     const score = side => {
       const list = airEntities.filter(e => e.side === side);
       if (list.length === 0) return 0;
-      return list.reduce((sum, e) => sum + (e.hp / (e.maxHp || 1)), 0) / list.length;
+      return list.reduce((sum, e) => {
+        const hp = this._health(e);
+        return sum + (hp.hp / (hp.maxHp || 1));
+      }, 0) / list.length;
     };
     const red = score('red');
     const blue = score('blue');
@@ -308,8 +329,9 @@ class AirCombatSystem {
       this.trails.set(entity.id, trail);
     }
     const last = trail[trail.length - 1];
-    if (last && Math.hypot(last[0] - entity.x, last[1] - entity.y) < this.trailMinStep) return;
-    trail.push([Math.round(entity.x), Math.round(entity.y), Math.round(entity.z || 0)]);
+    const tf = this._transform(entity);
+    if (last && Math.hypot(last[0] - tf.x, last[1] - tf.y) < this.trailMinStep) return;
+    trail.push([Math.round(tf.x), Math.round(tf.y), Math.round(tf.z || 0)]);
     if (trail.length > this.trailMaxPoints) trail.shift();
   }
 
@@ -336,17 +358,19 @@ class AirCombatSystem {
         continue;
       }
       const e = list[0];
+      const tf = this._transform(e);
+      const hp = this._health(e);
       parties[side] = {
         id: e.id,
         name: e.name,
         side: e.side,
-        hp: Math.round(e.hp),
-        maxHp: e.maxHp,
-        hpPercent: Math.round((e.hp / (e.maxHp || 1)) * 100),
-        alive: e.hp > 0,
-        altitude: Math.round(e.z || 0),
-        speedKmh: Math.round((e.speedMs || Math.hypot(e.vx || 0, e.vy || 0)) * 3.6),
-        heading: Math.round(e.heading),
+        hp: Math.round(hp.hp),
+        maxHp: hp.maxHp,
+        hpPercent: Math.round((hp.hp / (hp.maxHp || 1)) * 100),
+        alive: hp.hp > 0,
+        altitude: Math.round(tf.z || 0),
+        speedKmh: Math.round((e.speedMs || Math.hypot(tf.vx || 0, tf.vy || 0)) * 3.6),
+        heading: Math.round(tf.heading),
         pitch: Math.round(e.pitch || 0),
         roll: Math.round(e.roll || 0),
         missiles: e.missileCount || 0,
@@ -367,9 +391,11 @@ class AirCombatSystem {
     let distance = null;
     let aspect = null;
     if (a && b) {
-      distance = Math.round(Math.hypot(a.x - b.x, a.y - b.y));
-      const bearing = Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI;
-      const diff = Math.abs(((b.heading - bearing) % 360 + 360) % 360);
+      const aTf = this._transform(a);
+      const bTf = this._transform(b);
+      distance = Math.round(Math.hypot(aTf.x - bTf.x, aTf.y - bTf.y));
+      const bearing = Math.atan2(bTf.y - aTf.y, bTf.x - aTf.x) * 180 / Math.PI;
+      const diff = Math.abs(((bTf.heading - bearing) % 360 + 360) % 360);
       const aa = diff > 180 ? 360 - diff : diff;
       if (aa < 45) aspect = 'red_tail_chase';
       else if (aa > 135) aspect = 'head_on';

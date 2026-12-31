@@ -116,7 +116,6 @@ class View3D {
     const cols = data?.cols;
     const rows = data?.rows;
     const elevation = data?.elevation;
-    const terrainType = data?.terrainType;
     const width = data?.width || 10000;
     const depth = data?.height || 10000;
     if (!cols || !rows || !elevation || elevation.length !== cols * rows) return;
@@ -134,27 +133,16 @@ class View3D {
 
     const geometry = new THREE.PlaneGeometry(width, depth, cols - 1, rows - 1);
     const positions = geometry.attributes.position;
-    const colors = new Float32Array(positions.count * 3);
-    const palette = {
-      0: new THREE.Color(0x394151),
-      1: new THREE.Color(0x2f4a3a),
-      2: new THREE.Color(0x4a4f56),
-      3: new THREE.Color(0x5a5148),
-      4: new THREE.Color(0x2c3e50),
-      5: new THREE.Color(0x5a5343),
-      6: new THREE.Color(0x3d4a3a)
-    };
-
     for (let i = 0; i < positions.count; i++) {
-      const elev = elevation[i] || 0;
-      positions.setZ(i, elev);
-      const type = terrainType?.[i] ?? 0;
-      const color = palette[type] || palette[0];
-      const shade = Math.min(1.25, 0.75 + elev / 500);
-      colors[i * 3] = color.r * shade;
-      colors[i * 3 + 1] = color.g * shade;
-      colors[i * 3 + 2] = color.b * shade;
+      positions.setZ(i, elevation[i] || 0);
     }
+    this.terrainData = data;
+    this.terrainSlope = TerrainStyler.computeSlopeField(data);
+    this.terrainShade = TerrainStyler.computeHillshade(data, this.terrainSlope);
+    this.terrainStyle = Object.assign({ mode: 'type', contours: false, interval: 50 }, this.terrainStyle);
+    const colors = TerrainStyler.buildSurfaceColors(
+      data, this.terrainStyle.mode, this.terrainSlope, this.terrainShade
+    );
     geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     geometry.computeVertexNormals();
 
@@ -184,6 +172,66 @@ class View3D {
     this.groundMesh = mesh;
     this.terrainGroup.visible = this.terrainVisible !== false;
     this.scene.add(this.terrainGroup);
+    this._rebuildTerrainContours();
+  }
+
+  /** 移除旧等高线层并释放资源 */
+  _removeTerrainContours() {
+    if (!this.terrainGroup) return;
+    const old = this.terrainGroup.getObjectByName('terrainContours');
+    if (!old) return;
+    this.terrainGroup.remove(old);
+    old.geometry?.dispose?.();
+    old.material?.dispose?.();
+  }
+
+  /** 按当前样式重建等高线（Marching Squares，世界坐标直接叠加） */
+  _rebuildTerrainContours() {
+    this._removeTerrainContours();
+    if (!this.terrainGroup || !this.terrainData || !this.terrainStyle?.contours) return;
+    const positions = TerrainStyler.buildContourPositions(this.terrainData, {
+      interval: this.terrainStyle.interval
+    });
+    if (!positions.length) return;
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    const material = new THREE.LineBasicMaterial({
+      color: 0xf0f6fc,
+      transparent: true,
+      opacity: 0.38,
+      depthWrite: false
+    });
+    const lines = new THREE.LineSegments(geometry, material);
+    lines.name = 'terrainContours';
+    lines.renderOrder = 2;
+    this.terrainGroup.add(lines);
+  }
+
+  /**
+   * 切换 3D 地形显示样式：mode = type | elevation | slope，contours 开关，interval 等高距
+   * 只重建顶点色与等高线，不重建地形网格
+   */
+  setTerrainStyle(patch = {}) {
+    const next = { ...(this.terrainStyle || {}), ...patch };
+    if (!['type', 'elevation', 'slope'].includes(next.mode)) next.mode = 'type';
+    next.interval = Math.max(5, Number(next.interval) || 50);
+    next.contours = !!next.contours;
+    this.terrainStyle = next;
+    if (!this.terrainData || !this.groundMesh) return false;
+
+    const colors = TerrainStyler.buildSurfaceColors(
+      this.terrainData, next.mode, this.terrainSlope, this.terrainShade
+    );
+    const geometry = this.groundMesh.geometry;
+    const attr = geometry.getAttribute('color');
+    if (attr && attr.array && attr.array.length === colors.length) {
+      attr.array.set(colors);
+      attr.needsUpdate = true;
+    } else {
+      geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    }
+    this._rebuildTerrainContours();
+    return true;
   }
 
   setTerrainVisible(show) {
@@ -210,10 +258,42 @@ class View3D {
   }
 
   /**
+   * 归一化单个装备视觉描述符：兼容数据库条目（{ visual: {...} }）与扁平结构
+   * 返回 { model, scale, lod }；无可渲染模型时返回 null
+   */
+  static normalizeModelDescriptor(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const visual = raw.visual && typeof raw.visual === 'object' ? raw.visual : raw;
+    const model = typeof visual.model === 'string' && visual.model.trim()
+      ? visual.model.trim()
+      : null;
+    const lod = Array.isArray(visual.lod)
+      ? visual.lod.filter(level => (typeof level === 'string' && level.trim()) ||
+        (level && typeof level === 'object' && (level.model || level.url)))
+      : [];
+    if (!model && lod.length === 0) return null;
+    const scale = Number(visual.scale);
+    return {
+      model,
+      scale: Number.isFinite(scale) && scale > 0 ? scale : 1,
+      lod
+    };
+  }
+
+  static normalizeModelDescriptors(descriptors = {}) {
+    const normalized = {};
+    for (const [key, raw] of Object.entries(descriptors || {})) {
+      const descriptor = View3D.normalizeModelDescriptor(raw);
+      if (descriptor) normalized[key] = descriptor;
+    }
+    return normalized;
+  }
+
+  /**
    * 只保存装备视觉描述，模型在实体首次出现时按需加载
    */
   setModelDescriptors(descriptors = {}) {
-    this.modelDescriptors = descriptors;
+    this.modelDescriptors = View3D.normalizeModelDescriptors(descriptors);
   }
 
   /**
@@ -225,14 +305,20 @@ class View3D {
   }
 
   /**
-   * 确保某个装备模型已加载，失败时保留降级几何体
+   * 确保某个装备模型已加载（支持描述符中的多级 LOD），失败时保留降级几何体
    */
   async ensureModel(equipmentType) {
     if (!equipmentType || !this.modelLibrary || this.modelLibrary.has(equipmentType)) return false;
     const descriptor = this.modelDescriptors?.[equipmentType];
-    if (!descriptor?.model) return false;
-    const url = `${this.modelLibrary.basePath}/${descriptor.model}`;
-    const model = await this.modelLibrary.load(equipmentType, url);
+    if (!descriptor || (!descriptor.model && !(Array.isArray(descriptor.lod) && descriptor.lod.length))) return false;
+    if (!this.modelLibrary.getLoader()) {
+      if (!this._modelLoaderWarned) {
+        this._modelLoaderWarned = true;
+        console.warn('[View3D] THREE.GLTFLoader 不可用，装备模型将继续使用降级几何体');
+      }
+      return false;
+    }
+    const model = await this.modelLibrary.loadDescriptor(equipmentType, descriptor);
     if (model) this.onModelsLoaded?.();
     return !!model;
   }
@@ -250,7 +336,10 @@ class View3D {
     if (entity.equipmentType && this.modelLibrary && this.modelLibrary.has(entity.equipmentType)) {
       modelInstance = this.modelLibrary.createInstance(entity.equipmentType);
       if (modelInstance) {
-        const scale = entity.visual?.scale || 1;
+        const descriptorScale = Number(this.modelDescriptors?.[entity.equipmentType]?.scale);
+        const scale = (Number.isFinite(descriptorScale) && descriptorScale > 0)
+          ? descriptorScale
+          : (entity.visual?.scale || 1);
         modelInstance.scale.setScalar(scale);
         const tint = entity.side === 'red'
           ? new THREE.Color(0xffb3b0)
@@ -347,7 +436,10 @@ class View3D {
     }
 
     group.castShadow = true;
-    group.userData = { entityId: entity.id };
+    group.userData = {
+      entityId: entity.id,
+      ...(modelInstance ? { modelKey: entity.equipmentType } : {})
+    };
 
     return group;
   }
@@ -606,18 +698,42 @@ class View3D {
       this.updateEntity(entity, showLabels, showRange);
     }
 
-    // 移除不存在的
+    // 移除不存在的，并释放该实体独占的几何体/克隆材质
     for (const [id, mesh] of this.entities) {
       if (!currentIds.has(id)) {
-        this.scene.remove(mesh);
+        this.disposeEntityMesh(mesh);
         this.entities.delete(id);
       }
     }
   }
 
+  /**
+   * 释放单个实体网格：GLB 实例仅释放克隆材质，降级几何体释放几何体与材质
+   */
+  disposeEntityMesh(mesh) {
+    if (!mesh) return;
+    this.scene.remove(mesh);
+    const materials = new Set();
+    mesh.traverse(obj => {
+      if (!obj.isMesh && !obj.isLine && !obj.isPoints) return;
+      if (!obj.userData?.fromModel) obj.geometry?.dispose?.();
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      mats.forEach(m => m && materials.add(m));
+    });
+    materials.forEach(m => m.dispose?.());
+  }
+
   updateEntity(entity, showLabels, showRange) {
     const id = entity.id;
     let mesh = this.entities.get(id);
+
+    // 模型异步加载完成后，用真实 GLB 实例替换先前的降级几何体
+    if (mesh && entity.equipmentType && this.modelLibrary?.has(entity.equipmentType) &&
+        !mesh.userData?.modelKey) {
+      this.disposeEntityMesh(mesh);
+      this.entities.delete(id);
+      mesh = null;
+    }
 
     if (!mesh) {
       mesh = this.createEntityMesh(entity);
@@ -787,17 +903,22 @@ class View3D {
   }
 
   animate() {
-    requestAnimationFrame(() => this.animate());
+    if (this._disposed) return;
+    this._rafId = requestAnimationFrame(() => this.animate());
+    if (!this.renderer || !this.scene || !this.camera) return;
     this.updateEffects();
     this.updateFollowCamera();
     this.renderer.render(this.scene, this.camera);
   }
 
   resize() {
-    const aspect = this.container.clientWidth / this.container.clientHeight;
-    this.camera.aspect = aspect;
+    if (!this.renderer || !this.camera || !this.container) return;
+    const width = this.container.clientWidth;
+    const height = this.container.clientHeight;
+    if (!width || !height) return;
+    this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
-    this.renderer.setSize(this.container.clientWidth, this.container.clientHeight);
+    this.renderer.setSize(width, height);
   }
 
   setVisible(visible) {
@@ -837,10 +958,45 @@ class View3D {
     }
   }
 
+  /** 聚焦到指定实体（SceneAdapter 统一接口） */
+  focusEntity(entity) {
+    if (!entity) return;
+    this.focusOnPosition(entity.x, entity.y, entity.z || 0, 1500);
+  }
+
   destroy() {
+    this.dispose();
+  }
+
+  /** 释放场景内几何体/材质、实体网格与渲染器（SceneAdapter.dispose 接口） */
+  dispose() {
+    this._disposed = true;
+    if (this._rafId) {
+      cancelAnimationFrame(this._rafId);
+      this._rafId = null;
+    }
+    for (const [, mesh] of this.entities) {
+      this.disposeEntityMesh(mesh);
+    }
+    this.entities.clear();
+    this.clearEffects?.();
+    if (this.terrainGroup) {
+      this.scene?.remove(this.terrainGroup);
+      this.terrainGroup.traverse(obj => {
+        if (obj.geometry) obj.geometry.dispose();
+        if (obj.material) {
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          mats.forEach(m => m?.dispose?.());
+        }
+      });
+      this.terrainGroup = null;
+    }
     if (this.renderer) {
       this.renderer.dispose();
-      this.container.removeChild(this.renderer.domElement);
+      if (this.renderer.domElement?.parentNode === this.container) {
+        this.container.removeChild(this.renderer.domElement);
+      }
+      this.renderer = null;
     }
   }
 }

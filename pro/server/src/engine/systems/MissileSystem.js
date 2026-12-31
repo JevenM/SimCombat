@@ -6,13 +6,22 @@
 const { clamp, norm360, angleDiff } = require('./FlightModel');
 
 class MissileSystem {
-  constructor(terrain, damageScale = 1) {
+  constructor(terrain, damageScale = 1, world = null) {
     this.terrain = terrain;
+    this.world = world;
     this.missiles = [];
     this.nextMissileId = 1;
     this.maxMissiles = 32;
     // 伤害缩放：与航炮一致，避免一枚导弹直接秒杀
     this.damageScale = damageScale;
+  }
+
+  _transform(entity) {
+    return this.world ? this.world.getTransform(entity) : entity;
+  }
+
+  _health(entity) {
+    return this.world ? this.world.getHealth(entity) : entity;
   }
 
   /**
@@ -27,6 +36,7 @@ class MissileSystem {
     if ((shooter.missileCount || 0) <= 0) return null;
     if (this.missiles.length >= this.maxMissiles) return null;
 
+    const shooterTf = this._transform(shooter);
     shooter.missileCount -= 1;
 
     const missile = {
@@ -36,10 +46,11 @@ class MissileSystem {
       shooterName: shooter.name,
       targetId: target.id,
       targetName: target.name,
-      x: shooter.x,
-      y: shooter.y,
-      z: shooter.z || 0,
-      heading: shooter.heading,
+      // 坐标快照拷贝：导弹独立于载机运动，不能引用组件对象
+      x: shooterTf.x,
+      y: shooterTf.y,
+      z: shooterTf.z || 0,
+      heading: shooterTf.heading,
       speed: spec.speed || 1000,
       maxTurnRate: spec.maxTurnRateDeg || 45,
       damage: (spec.damage || 120) * this.damageScale,
@@ -75,9 +86,10 @@ class MissileSystem {
       const target = entities.find(e => e.id === missile.targetId);
 
       missile.life -= dt;
+      const targetHp = target ? this._health(target) : null;
 
       // 目标已损毁或寿命耗尽 → 自毁
-      if (!target || target.hp <= 0) {
+      if (!target || targetHp.hp <= 0) {
         results.push({ outcome: 'lost', missile, target, reason: 'target_down' });
         this.missiles.splice(i, 1);
         continue;
@@ -93,12 +105,14 @@ class MissileSystem {
         continue;
       }
 
+      const targetTf = this._transform(target);
+
       // ---- 提前拦截命中点（比例导引）+ 受限转向 ----
-      const dist = Math.hypot(target.x - missile.x, target.y - missile.y);
+      const dist = Math.hypot(targetTf.x - missile.x, targetTf.y - missile.y);
       const closing = Math.max(60, missile.speed - (target.speedMs || 0));
       const timeToImpact = Math.min(6, dist / closing);
-      const aimX = target.x + (target.vx || 0) * timeToImpact;
-      const aimY = target.y + (target.vy || 0) * timeToImpact;
+      const aimX = targetTf.x + (targetTf.vx || 0) * timeToImpact;
+      const aimY = targetTf.y + (targetTf.vy || 0) * timeToImpact;
 
       const desired = Math.atan2(aimY - missile.y, aimX - missile.x) * 180 / Math.PI;
       const maxTurn = missile.maxTurnRate * dt;
@@ -112,7 +126,7 @@ class MissileSystem {
       missile.x += Math.cos(rad) * missile.speed * dt;
       missile.y += Math.sin(rad) * missile.speed * dt;
       // 高度向目标靠拢
-      missile.z = missile.z + clamp((target.z || 0) - missile.z, -300 * dt, 300 * dt);
+      missile.z = missile.z + clamp((targetTf.z || 0) - missile.z, -300 * dt, 300 * dt);
 
       // 干扰弹：红外/雷达导引头被骗概率
       const now = Date.now();
@@ -130,13 +144,13 @@ class MissileSystem {
       const segY = missile.y - fromY;
       const segLen2 = segX * segX + segY * segY;
       let t = segLen2 > 0
-        ? ((target.x - fromX) * segX + (target.y - fromY) * segY) / segLen2
+        ? ((targetTf.x - fromX) * segX + (targetTf.y - fromY) * segY) / segLen2
         : 0;
       t = clamp(t, 0, 1);
       const closestX = fromX + segX * t;
       const closestY = fromY + segY * t;
-      const minDist = Math.hypot(target.x - closestX, target.y - closestY);
-      const altDiff = Math.abs((target.z || 0) - missile.z);
+      const minDist = Math.hypot(targetTf.x - closestX, targetTf.y - closestY);
+      const altDiff = Math.abs((targetTf.z || 0) - missile.z);
 
       if (minDist <= missile.proxyFuze && altDiff < 400) {
         results.push(this.resolveDetonation(missile, target));
@@ -160,8 +174,9 @@ class MissileSystem {
     }
 
     const damage = missile.damage * (0.75 + Math.random() * 0.5);
-    target.hp = Math.max(0, target.hp - damage);
-    if (target.hp <= 0) {
+    const targetHp = this._health(target);
+    targetHp.hp = Math.max(0, targetHp.hp - damage);
+    if (targetHp.hp <= 0) {
       target.status = 'destroyed';
     }
 

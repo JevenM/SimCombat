@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>SimCombat Pro - 军事仿真推演系统</title>
-  <link rel="stylesheet" href="css/style.css?v=14">
+  <link rel="stylesheet" href="css/style.css?v=20">
   <!-- Leaflet CSS（本地 vendor，离线可用） -->
   <link rel="stylesheet" href="vendor/leaflet.css" />
   <!-- Three.js（本地 vendor，离线可用） -->
   <script src="vendor/three.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
+  <script src="vendor/GLTFLoader.js?v=20"></script>
 </head>
 <body>
   <!-- ====== 顶部栏：全局共用的推演控制 / 视图切换 / 想定文件操作 / 运行状态 ====== -->
@@ -44,6 +44,15 @@
           <label class="chk" title="在地图上显示单位名称标签"><input type="checkbox" id="showLabels"> 标签</label>
           <label class="chk" title="显示武器射程圈（短虚线）"><input type="checkbox" id="showRange"> 射程</label>
           <label class="chk" title="显示地形叠加"><input type="checkbox" id="showTerrain"> 地形</label>
+          <label class="toolbar-field" title="3D 地形着色方式（不影响 2D 地图）">
+            <span>地形样式</span>
+            <select id="terrainStyle" class="compact-select">
+              <option value="type">地形类型</option>
+              <option value="elevation">高程分层</option>
+              <option value="slope">坡度</option>
+            </select>
+          </label>
+          <label class="chk" title="在 3D 地形上叠加等高线（等高距 50m）"><input type="checkbox" id="showContours"> 等高线</label>
         </div>
       </div>
 
@@ -84,12 +93,8 @@
       <div class="tab-panels">
         <!-- ---------- 模块一：想定 ---------- -->
         <div class="tab-panel active" data-panel="scenario">
-          <div class="workflow-steps" id="workflowSteps">
-            <span class="workflow-step active" data-step="area">1 模板</span>
-            <span class="workflow-step" data-step="deploy">2 部署</span>
-            <span class="workflow-step" data-step="target">3 设目标</span>
-            <span class="workflow-step" data-step="run">4 推演</span>
-          </div>
+          <div class="workflow-steps" id="workflowSteps" aria-label="操作流程"></div>
+          <div id="guideCard" class="guide-card" role="region" aria-label="新手引导"></div>
           <section class="panel-section">
             <h3>⚙️ 想定模板</h3>
             <div class="setting-row">
@@ -229,7 +234,7 @@
             <div class="setting-row">
               <label>🎓 训练回合:</label>
               <input id="rlEpisodes" type="number" value="500" min="10" max="2000" step="10" style="width:42px" title="建议 300~1000 回合，约 3~10 秒">
-              <button id="btnRlTrain" class="btn btn-secondary btn-small" style="flex:1" title="让两台 AI 自对弈学习机动策略">▶ 自对弈训练</button>
+              <button id="btnRlTrain" class="btn btn-secondary btn-small" style="flex:1" title="自对弈训练，完成后自动启用 RL 决策策略">🎓 训练并启用 RL</button>
             </div>
             <div class="setting-row">
               <button id="btnRlReset" class="btn btn-secondary btn-small" style="flex:1" title="清空已学习的 Q 表">🗑️ 清空 Q 表</button>
@@ -438,33 +443,68 @@
         </div>
       </div>
 
-      <!-- 回放控制条 -->
-      <div class="replay-bar" id="replayBar" style="display:none">
-        <button id="replayPlay">▶</button>
-        <input type="range" id="replaySlider" min="0" max="100" value="0">
-        <span id="replayTime">0:00 / 0:00</span>
-        <select id="replaySpeed" title="回放速率">
-          <option value="0.5">0.5x</option>
-          <option value="1" selected>1x</option>
-          <option value="1.5">1.5x</option>
-          <option value="2">2x</option>
-          <option value="3">3x</option>
-        </select>
-        <select id="savedReplays" class="replay-select" title="已保存回放">
-          <option value="">-- 选择回放 --</option>
-        </select>
-        <button id="btnSaveReplay" title="保存当前推演">💾</button>
-        <button id="btnLoadReplay" title="读取并播放选中回放">📂</button>
-        <button id="replayClose">✕</button>
+      <!-- 阶段提示横幅：运行/回放中解释锁定原因并提供快捷动作 -->
+      <div id="phaseBanner" class="phase-banner" role="status" aria-live="polite" hidden>
+        <span id="phaseBannerText"></span>
+        <button id="phaseBannerAction" class="btn btn-small" hidden></button>
+      </div>
+
+      <!-- 回放控制条：常驻入口（无回放时只显示选择与读取） -->
+      <div class="replay-bar" id="replayBar" aria-label="回放控制条">
+        <div class="replay-picker">
+          <span class="replay-label" title="已保存的推演回放">回放</span>
+          <select id="savedReplays" class="replay-select" title="已保存回放" aria-label="选择已保存的回放">
+            <option value="">-- 选择回放 --</option>
+          </select>
+          <button id="btnLoadReplay" class="replay-btn-text" title="读取并播放选中回放" aria-label="读取并播放回放">📂 读取</button>
+          <button id="btnSaveReplay" class="replay-btn-text" title="保存当前推演为回放" aria-label="保存当前推演回放">💾 保存</button>
+        </div>
+        <div id="replayTransport" class="replay-transport" hidden>
+          <button id="replayPlay" title="播放/暂停回放" aria-label="播放或暂停回放">▶</button>
+          <input type="range" id="replaySlider" min="0" max="100" value="0" aria-label="回放进度">
+          <span id="replayTime">0:00 / 0:00</span>
+          <select id="replaySpeed" title="回放速率" aria-label="回放速率">
+            <option value="0.5">0.5x</option>
+            <option value="1" selected>1x</option>
+            <option value="1.5">1.5x</option>
+            <option value="2">2x</option>
+            <option value="3">3x</option>
+          </select>
+          <button id="replayClose" title="退出回放并返回编辑" aria-label="退出回放">✕</button>
+        </div>
       </div>
     </div>
 
     <!-- 右侧面板切换按钮 -->
-    <button id="toggleRightPanel" class="panel-toggle right" title="收起/展开右侧面板">▶</button>
+    <button id="toggleRightPanel" class="panel-toggle right" title="收起/展开右侧面板" aria-label="收起或展开右侧面板" aria-expanded="true">▶</button>
 
-    <!-- ====== 右侧面板：态势监视（单位状态 / 战损统计 / 回放 / 日志） ====== -->
-    <aside class="stats-panel" id="rightPanel">
-      <section class="panel-section">
+    <!-- ====== 右侧面板：可浮动态势监视（固定实时摘要 + 可滚动详情） ====== -->
+    <aside class="stats-panel" id="rightPanel" aria-label="态势监视面板">
+      <header class="situation-header" id="rightPanelDragHandle" title="拖动标题栏可浮动到主画面上方，双击切换浮动/停靠">
+        <div class="situation-head">
+          <div class="situation-title-wrap">
+            <span class="situation-grip" aria-hidden="true">⠿</span>
+            <span class="situation-title">态势监视</span>
+          </div>
+          <div class="situation-actions">
+            <button type="button" id="btnRightFloat" class="rp-action-btn" aria-label="浮动或停靠面板" aria-pressed="false" title="浮动到主画面上方 / 停靠回右侧">浮动</button>
+            <button type="button" id="btnRightMinimize" class="rp-action-btn" aria-label="收起或展开面板内容" aria-expanded="true" title="收起或展开面板内容">收起</button>
+          </div>
+        </div>
+        <div class="situation-live" aria-label="实时摘要">
+          <span class="situation-chip" title="推演状态"><span class="situation-dot" id="rpStatusDot" aria-hidden="true"></span><b id="rpStatus">待机</b></span>
+          <span class="situation-chip" title="累计交火次数">交火 <b id="rpEngagements">0</b></span>
+          <span class="situation-chip red" title="红军战损">红损 <b id="rpRedLoss">0</b></span>
+          <span class="situation-chip blue" title="蓝军战损">蓝损 <b id="rpBlueLoss">0</b></span>
+        </div>
+      </header>
+      <div class="module-toolbar" id="moduleToolbar" aria-label="模块布局控制">
+        <span class="module-toolbar-label">模块</span>
+        <button type="button" id="btnModulesColumn" class="rp-action-btn" aria-pressed="false" title="将所有模块停靠回右侧并收成单列摘要">收成一列</button>
+        <button type="button" id="btnModulesExpand" class="rp-action-btn" title="展开所有模块内容">展开全部</button>
+      </div>
+      <div class="stats-panel-body" id="rightPanelBody">
+      <section class="panel-section" data-module-id="unit-status">
         <h3>📋 单位实时状态</h3>
         <div class="unit-picker">
           <div class="btn-group">
@@ -485,16 +525,16 @@
         </div>
       </section>
 
-      <section class="panel-section">
+      <section class="panel-section" data-module-id="view-jump">
         <h3>🔭 视角跳转</h3>
         <div class="btn-group">
           <button id="btnViewRed" class="btn btn-danger" style="flex:1">🔴 红方位置</button>
           <button id="btnViewBlue" class="btn btn-primary" style="flex:1">🔵 蓝方位置</button>
         </div>
-        <p class="picker-hint">点击后 2D/3D 视角跳转到该阵营并持续跟随；再次点击同一按钮取消跟随</p>
+        <p class="picker-hint">点击跳转并跟随，再次点击取消跟随</p>
       </section>
 
-      <section class="panel-section">
+      <section class="panel-section" data-module-id="battle-stats">
         <h3>📊 战损统计</h3>
 
         <div class="stats-card">
@@ -541,38 +581,40 @@
             </div>
           </div>
         </div>
+      </section>
 
-        <div class="stats-card">
-          <h4>🎯 实时态势</h4>
-          <div class="battle-status">
-            <div class="status-row">
-              <span class="label">推演状态:</span>
-              <span id="statusText" class="badge stopped">待机</span>
-            </div>
-            <div class="status-row">
-              <span class="label">交火次数:</span>
-              <span id="engagementCount" class="value">0</span>
-            </div>
-            <div class="status-row">
-              <span class="label">战术主导:</span>
-              <span id="dominantSide" class="value">均势</span>
-            </div>
+      <section class="panel-section" data-module-id="live-situation">
+        <h3>🎯 实时态势</h3>
+        <div class="battle-status">
+          <div class="status-row">
+            <span class="label">推演状态:</span>
+            <span id="statusText" class="badge stopped">待机</span>
           </div>
-        </div>
-
-        <div class="stats-card">
-          <h4>🏆 推演结论</h4>
-          <div id="conclusion" class="conclusion">
-            <p class="pending">推演准备就绪</p>
+          <div class="status-row">
+            <span class="label">交火次数:</span>
+            <span id="engagementCount" class="value">0</span>
+          </div>
+          <div class="status-row">
+            <span class="label">战术主导:</span>
+            <span id="dominantSide" class="value">均势</span>
           </div>
         </div>
       </section>
 
-      <section class="panel-section">
+      <section class="panel-section" data-module-id="conclusion">
+        <h3>🏆 推演结论</h3>
+        <div id="conclusion" class="conclusion">
+          <p class="pending">推演准备就绪</p>
+        </div>
+      </section>
+
+      <section class="panel-section" data-module-id="logs">
         <h3>📜 推演日志</h3>
         <div id="logPanel" class="log-panel"></div>
         <button id="btnExportLogs" class="btn btn-secondary btn-small" style="margin-top:8px;width:100%">📥 导出日志</button>
       </section>
+      </div>
+      <div class="situation-resize" id="rightPanelResize" title="拖动调整面板大小，双击恢复默认" aria-hidden="true" hidden></div>
     </aside>
   </div>
 
@@ -586,7 +628,8 @@
       var fallbacks = [
         ['L', 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'],
         ['THREE', 'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js'],
-        ['L.PolylineDecorator', 'https://unpkg.com/leaflet-polylinedecorator@1.6.0/dist/leaflet.polylineDecorator.js']
+        ['L.PolylineDecorator', 'https://unpkg.com/leaflet-polylinedecorator@1.6.0/dist/leaflet.polylineDecorator.js'],
+        ['THREE.GLTFLoader', 'https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js']
       ];
       fallbacks.forEach(function (item) {
         var key = item[0];
@@ -599,19 +642,29 @@
     })();
   </script>
   <!-- 攻击动画 -->
-  <script src="js/AttackAnimations.js?v=14"></script>
+  <script src="js/AttackAnimations.js?v=20"></script>
   <!-- 共享坐标服务 -->
-  <script src="../shared/CoordinateMath.js?v=14"></script>
+  <script src="../shared/CoordinateMath.js?v=20"></script>
   <!-- 场景抽象 -->
-  <script src="js/scene/SceneAdapter.js?v=14"></script>
-  <script src="js/scene/SceneRegistry.js?v=14"></script>
-  <script src="js/scene/ModelLibrary.js?v=14"></script>
+  <script src="js/scene/SceneAdapter.js?v=20"></script>
+  <script src="js/scene/SceneRegistry.js?v=20"></script>
+  <script src="js/scene/ModelLibrary.js?v=20"></script>
+  <script src="js/scene/TerrainStyler.js?v=20"></script>
+  <!-- 客户端核心接缝：事件总线 / 状态 / 命令客户端 / 反馈 / 引导 / 回放 -->
+  <script src="js/core/EventBus.js?v=20"></script>
+  <script src="js/core/AppState.js?v=20"></script>
+  <script src="js/core/CommandClient.js?v=20"></script>
+  <script src="js/core/Toast.js?v=20"></script>
+  <script src="js/core/ReplayController.js?v=20"></script>
+  <script src="js/core/WorkflowGuide.js?v=20"></script>
+  <script src="js/core/SituationPanel.js?v=20"></script>
+  <script src="js/core/DockableModules.js?v=20"></script>
   <!-- 主程序 -->
-  <script src="js/Map2D.js?v=14"></script>
-  <script src="js/View3D.js?v=14"></script>
-  <script src="js/AirDuel.js?v=14"></script>
-  <script src="js/EquipmentPanel.js?v=14"></script>
-  <script src="js/StatsPanel.js?v=14"></script>
-  <script src="js/main.js?v=14"></script>
+  <script src="js/Map2D.js?v=20"></script>
+  <script src="js/View3D.js?v=20"></script>
+  <script src="js/AirDuel.js?v=20"></script>
+  <script src="js/EquipmentPanel.js?v=20"></script>
+  <script src="js/StatsPanel.js?v=20"></script>
+  <script src="js/main.js?v=20"></script>
 </body>
 </html>

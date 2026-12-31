@@ -136,3 +136,44 @@ test('城市预设：A* 寻路绕开建筑且航点均可通行', () => {
   assert.ok(path && path.length > 1);
   assert.ok(path.slice(0, -1).every(p => terrain.isPassableFor(p.x, p.y, 'wheeled')));
 });
+
+test('显式阶段状态机：编辑/运行/结束阶段切换', () => {
+  const Simulation = require('../src/engine/Simulation');
+  const sim = new Simulation();
+  assert.equal(sim.phaseState.get(), 'editing');
+  sim.isRunning = true;
+  assert.equal(sim.phaseState.get(), 'running');
+  sim.isRunning = false;
+  sim.stats.endTime = Date.now();
+  assert.equal(sim.phaseState.get(), 'finished');
+});
+
+test('回放阶段拒绝编辑命令，退出后恢复', () => {
+  const { validateCommand } = require('../src/commands/CommandRouter');
+  const sim = { isRunning: false, stats: {}, phaseState: null };
+  sim.phaseState = new (require('../src/engine/PhaseState'))(sim);
+  sim.phaseState.enterReplay();
+
+  const blocked = validateCommand({ cmd: 'createEntity', config: { side: 'red', equipmentType: 'tank', x: 1, y: 2 } }, sim);
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.error, /回放/);
+
+  sim.phaseState.exitReplay();
+  const allowed = validateCommand({ cmd: 'createEntity', config: { side: 'red', equipmentType: 'tank', x: 1, y: 2 } }, sim);
+  assert.equal(allowed.ok, true);
+});
+
+test('applyTemplate 必须提供想定模板或场景', () => {
+  const missing = validateCommand({ cmd: 'applyTemplate' }, { isRunning: false });
+  assert.equal(missing.ok, false);
+  const ok = validateCommand({ cmd: 'applyTemplate', template: 'urban', preset: 'urban' }, { isRunning: false });
+  assert.equal(ok.ok, true);
+});
+
+test('状态广播不再携带逐格地形数组', () => {
+  const Simulation = require('../src/engine/Simulation');
+  const sim = new Simulation();
+  const state = sim.getState();
+  assert.equal(state.terrain.terrainType, undefined);
+  assert.ok(state.terrain.cols > 0 && state.terrain.rows > 0);
+});

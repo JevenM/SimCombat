@@ -3,8 +3,9 @@
  * 集成所有子系统：地形、AI、战斗、感知、运动
  */
 const TerrainManager = require('./TerrainManager');
+const PhaseState = require('./PhaseState');
+const World = require('./ecs/World');
 const { BehaviorTree, Selector, Sequence, AttackTarget, FindNearestEnemy, Retreat, CheckHealth, MoveTo, Patrol, Condition } = require('./ai/BehaviorTree');
-const { TacticalAI } = require('./ai/TacticalAI');
 const SmartTacticalAI = require('./ai/SmartTacticalAI');
 const CombatSystem = require('./systems/CombatSystem');
 const PerceptionSystem = require('./systems/PerceptionSystem');
@@ -16,6 +17,7 @@ class Simulation {
   constructor(config = {}) {
     this.time = 0;
     this.stepCount = 0;  // 仿真步数计数器
+    this.world = new World();
     this.dt = config.dt || 1;
     this.isRunning = false;
     this.intervalId = null;
@@ -24,18 +26,18 @@ class Simulation {
 
     // 初始化子系统
     this.terrain = new TerrainManager(10000, 10000, 50);
-    this.combat = new CombatSystem(this.terrain);
-    this.perception = new PerceptionSystem(this.terrain);
-    this.movement = new MovementSystem(this.terrain);
-    this.tacticalAI = new TacticalAI(this.terrain);
-    this.smartAI = new SmartTacticalAI(this.terrain, this.movement);
+    this.combat = new CombatSystem(this.terrain, this.world);
+    this.perception = new PerceptionSystem(this.terrain, this.world);
+    this.movement = new MovementSystem(this.terrain, this.world);
+    this.smartAI = new SmartTacticalAI(this.terrain, this.movement, this.world);
     this.useSmartAI = config.useSmartAI !== false;
     this.aiStyle = 'balanced'; // aggressive, balanced, defensive
 
     // 空战对决子系统（仅在 duelMode 下接管空中单位）
     this.airCombat = new AirCombatSystem(this.terrain, this.combat, {
       subSteps: config.airSubSteps || 10,
-      damageScale: config.airDamageScale ?? 0.3
+      damageScale: config.airDamageScale ?? 0.3,
+      world: this.world
     });
     this.duelMode = false;
     this.duelResult = null;
@@ -81,6 +83,17 @@ class Simulation {
 
     // 预定义AI模板
     this.aiTemplates = this.createAITemplates();
+
+    // 显式阶段状态机（服务端权威，随 state 广播下发）
+    this.phaseState = new PhaseState(this);
+  }
+
+  _transform(entity) {
+    return this.world.getTransform(entity);
+  }
+
+  _health(entity) {
+    return this.world.getHealth(entity);
   }
 
   // 创建AI行为树模板
@@ -117,7 +130,10 @@ class Simulation {
               new AttackTarget((e, bb) => bb.target)
             ))
             .addChild(new FindNearestEnemy())
-            .addChild(new MoveTo((e, bb) => ({x: e.defendX || e.x, y: e.defendY || e.y}), 20))
+            .addChild(new MoveTo((e, bb) => {
+              const tf = this._transform(e);
+              return { x: e.defendX || tf.x, y: e.defendY || tf.y };
+            }, 20))
           );
       },
 
@@ -127,10 +143,12 @@ class Simulation {
           .setRoot(new Selector('Root')
             .addChild(new Sequence('AvoidThreat')
               .addChild(new Condition('CheckThreats', (e, bb) => {
-                const nearbyThreats = bb.entities?.filter(en =>
-                  en.side !== e.side &&
-                  Math.hypot(en.x - e.x, en.y - e.y) < (e.vision || 200)
-                );
+                const eTf = this._transform(e);
+                const nearbyThreats = bb.entities?.filter(en => {
+                  if (en.side === e.side) return false;
+                  const enTf = this._transform(en);
+                  return Math.hypot(enTf.x - eTf.x, enTf.y - eTf.y) < (e.vision || 200);
+                });
                 return nearbyThreats?.length > 0;
               }))
               .addChild(new Retreat())
@@ -227,6 +245,9 @@ class Simulation {
       entity.z = this.terrain.getElevation(entity.x, entity.y);
     }
 
+    // 将位置与生命字段迁移到 ECS 组件（访问器兼容原有读写方式）
+    this.world.attach(entity);
+
     // 创建行为树
     const aiTemplate = this.aiTemplates[entity.aiType];
     if (aiTemplate) {
@@ -244,6 +265,7 @@ class Simulation {
       const entity = this.entities[idx];
       this.entities.splice(idx, 1);
       this.entityBehaviors.delete(id);
+      this.world.removeEntity(id);
       return entity;
     }
     return null;
@@ -269,6 +291,7 @@ class Simulation {
     this.time = 0;
     this.stepCount = 0;
     this.entities = [];
+    this.world.clear();
     this.entityBehaviors.clear();
     this.replay = [];
     this.resetStats();
@@ -312,17 +335,20 @@ class Simulation {
     const scenario = {
       name: this.currentScenario?.name || '当前想定',
       deployByTerrain: false,
-      entities: this.entities.map(e => ({
-        id: e.id,
-        side: e.side,
-        equipmentType: e.equipmentType,
-        name: e.name,
-        x: e.x,
-        y: e.y,
-        z: e.z,
-        heading: e.heading,
-        aiType: e.aiType
-      }))
+      entities: this.entities.map(e => {
+        const tf = this._transform(e);
+        return {
+          id: e.id,
+          side: e.side,
+          equipmentType: e.equipmentType,
+          name: e.name,
+          x: tf.x,
+          y: tf.y,
+          z: tf.z,
+          heading: tf.heading,
+          aiType: e.aiType
+        };
+      })
     };
     this.stop();
     this.blackboard.combatEvents = [];
@@ -395,7 +421,7 @@ class Simulation {
               distance: Math.round(result.distance)
             });
 
-            if (target.hp <= 0) {
+            if (this._health(target).hp <= 0) {
               this.recordKill(attacker, target);
             }
           }
@@ -404,10 +430,10 @@ class Simulation {
     } else {
       // 使用原有行为树
       for (const entity of this.entities) {
-        if (entity.hp <= 0) continue;
+        if (this._health(entity).hp <= 0) continue;
         const behavior = this.entityBehaviors.get(entity.id);
         if (behavior) {
-          behavior.tick(entity, this.dt);
+          behavior.tick(entity, this.dt, this.world);
         }
       }
       // 原有自动交战处理
@@ -420,15 +446,16 @@ class Simulation {
     // 5. 更新统计
     this.updateStats();
 
-    // 6. 记录帧
-    if (this.replayEnabled) {
-      this.recordFrame();
-    }
-
-    // 7. 检查结束条件
+    // 6. 检查结束条件（结束帧由下方统一记录，避免重复序列化）
     this.checkEndConditions();
 
-    return this.getState();
+    // 7. 单次序列化：同时供广播与回放帧复用
+    const state = this.getState();
+    if (this.replayEnabled) {
+      this.recordFrame(state.entities);
+    }
+
+    return state;
   }
 
   // ====== 空战对决 ======
@@ -445,6 +472,7 @@ class Simulation {
     this.time = 0;
     this.stepCount = 0;
     this.entities = [];
+    this.world.clear();
     this.entityBehaviors.clear();
     this.replay = [];
     this.blackboard.combatEvents = [];
@@ -481,8 +509,8 @@ class Simulation {
 
     // 未指定航向时默认相向对冲
     const bearingRedToBlue = Math.atan2(bluePos.y - redPos.y, bluePos.x - redPos.x) * 180 / Math.PI;
-    if (red.heading === undefined) redEntity.heading = bearingRedToBlue;
-    if (blue.heading === undefined) blueEntity.heading = (bearingRedToBlue + 180) % 360;
+    if (red.heading === undefined) this._transform(redEntity).heading = bearingRedToBlue;
+    if (blue.heading === undefined) this._transform(blueEntity).heading = (bearingRedToBlue + 180) % 360;
 
     this.duelMode = true;
     this.movement.airDrivenExternally = true;
@@ -548,7 +576,7 @@ class Simulation {
       this.stats.winner = result.ended.winner;
       this.stats.endReason = result.ended.reason;
       this.stats.endTime = Date.now();
-      if (this.replayEnabled) this.recordFrame();
+      // 结束帧由 step() 在检查结束条件后统一记录（包含胜负信息）
       this.stop();
     }
   }
@@ -625,7 +653,7 @@ class Simulation {
       distance: ev.distance
     });
 
-    if (target.hp <= 0 && !target.__killRecorded) {
+    if (this._health(target).hp <= 0 && !target.__killRecorded) {
       target.__killRecorded = true;
       this.recordKill(attacker, target);
     }
@@ -634,7 +662,7 @@ class Simulation {
   // 自动目标识别与交战处理
   processAutoEngagement() {
     for (const entity of this.entities) {
-      if (entity.hp <= 0) continue;
+      if (this._health(entity).hp <= 0) continue;
 
       // 所有存活单位自动攻击射程内的敌方目标
       const target = this.findBestTarget(entity);
@@ -655,7 +683,7 @@ class Simulation {
             distance: Math.round(result.distance)
           });
 
-          if (target.hp <= 0) {
+          if (this._health(target).hp <= 0) {
             this.recordKill(entity, target);
           }
         }
@@ -668,19 +696,22 @@ class Simulation {
     const enemies = entity.detectedContacts || [];
     let bestTarget = null;
     let bestScore = -Infinity;
+    const entityTf = this._transform(entity);
 
     for (const contact of enemies) {
       const target = this.entities.find(e => e.id === contact.id);
-      if (!target || target.hp <= 0 || target.side === entity.side) continue;
+      const targetHp = target ? this._health(target) : null;
+      if (!target || targetHp.hp <= 0 || target.side === entity.side) continue;
+      const targetTf = this._transform(target);
 
-      const dist = Math.hypot(target.x - entity.x, target.y - entity.y);
+      const dist = Math.hypot(targetTf.x - entityTf.x, targetTf.y - entityTf.y);
 
       // 超出射程
       if (dist > entity.range) continue;
 
       // 检查视线
       if (this.terrain && !this.terrain.hasLineOfSight(
-        entity.x, entity.y, target.x, target.y,
+        entityTf.x, entityTf.y, targetTf.x, targetTf.y,
         entity.height || 2, target.height || 2
       )) continue;
 
@@ -693,11 +724,11 @@ class Simulation {
       score += (1 - rangeRatio) * 15; // 最大15分
 
       // 2. 威胁度评分：高火力低血量 = 高威胁，优先消灭
-      const threatLevel = (target.damage || 0) * (target.fireRate || 1) / Math.max(1, target.hp);
+      const threatLevel = (target.damage || 0) * (target.fireRate || 1) / Math.max(1, targetHp.hp);
       score += Math.min(threatLevel * 10, 25); // 最大25分
 
       // 3. 易击杀评分：血量越低越优先
-      const killBonus = 1 - (target.hp / Math.max(1, target.maxHp));
+      const killBonus = 1 - (targetHp.hp / Math.max(1, targetHp.maxHp));
       score += killBonus * 20; // 最大20分
 
       // 4. 目标类型优先级
@@ -715,14 +746,14 @@ class Simulation {
       // 5. 协同加成：有其他友军攻击同一目标时加分
       const alliesAttackingSame = this.entities.filter(e =>
         e.side === entity.side &&
-        e.hp > 0 &&
+        this._health(e).hp > 0 &&
         e.attackTarget?.id === target.id
       ).length;
       score += alliesAttackingSame * 5; // 每个友军+5分
 
       // 6. 角度优势：正面攻击坦克减分，侧翼攻击加分
-      const targetHeading = (target.heading || 0) * Math.PI / 180;
-      const relativeAngle = Math.atan2(entity.y - target.y, entity.x - target.x);
+      const targetHeading = (targetTf.heading || 0) * Math.PI / 180;
+      const relativeAngle = Math.atan2(entityTf.y - targetTf.y, entityTf.x - targetTf.x);
       const frontAngle = Math.abs(relativeAngle - targetHeading);
       const isFront = frontAngle < Math.PI / 4 || frontAngle > 3 * Math.PI / 4;
       if (target.type === 'tank' && !isFront) {
@@ -751,7 +782,7 @@ class Simulation {
 
     // 标记受害者为已摧毁状态
     victim.status = 'destroyed';
-    victim.hp = 0;
+    this._health(victim).hp = 0;
 
     this.blackboard.combatEvents.push({
       step: this.stepCount,
@@ -775,12 +806,12 @@ class Simulation {
   }
 
   updateStats() {
-    const redUnits = this.entities.filter(e => e.side === 'red' && e.hp > 0);
-    const blueUnits = this.entities.filter(e => e.side === 'blue' && e.hp > 0);
+    const redUnits = this.entities.filter(e => e.side === 'red' && this._health(e).hp > 0);
+    const blueUnits = this.entities.filter(e => e.side === 'blue' && this._health(e).hp > 0);
 
     // 计算伤亡
-    const redDead = this.entities.filter(e => e.side === 'red' && e.hp <= 0).length;
-    const blueDead = this.entities.filter(e => e.side === 'blue' && e.hp <= 0).length;
+    const redDead = this.entities.filter(e => e.side === 'red' && this._health(e).hp <= 0).length;
+    const blueDead = this.entities.filter(e => e.side === 'blue' && this._health(e).hp <= 0).length;
 
     this.stats.redUnits = redUnits.length;
     this.stats.blueUnits = blueUnits.length;
@@ -789,10 +820,10 @@ class Simulation {
 
     // 计算价值比
     const redValue = this.entities
-      .filter(e => e.side === 'red' && e.hp > 0)
+      .filter(e => e.side === 'red' && this._health(e).hp > 0)
       .reduce((sum, e) => sum + (e.cost || 0), 0);
     const blueValue = this.entities
-      .filter(e => e.side === 'blue' && e.hp > 0)
+      .filter(e => e.side === 'blue' && this._health(e).hp > 0)
       .reduce((sum, e) => sum + (e.cost || 0), 0);
     this.stats.redValue = redValue;
     this.stats.blueValue = blueValue;
@@ -806,8 +837,8 @@ class Simulation {
     if (this.entities.length === 0) return;
 
     // 按阵营存活单位数判定（空中单位同样计入，否则纯空战场景会立刻判平局）
-    const redUnits = this.entities.filter(e => e.side === 'red' && e.hp > 0);
-    const blueUnits = this.entities.filter(e => e.side === 'blue' && e.hp > 0);
+    const redUnits = this.entities.filter(e => e.side === 'red' && this._health(e).hp > 0);
+    const blueUnits = this.entities.filter(e => e.side === 'blue' && this._health(e).hp > 0);
 
     let winner = null;
     let reason = '';
@@ -827,10 +858,7 @@ class Simulation {
       this.stats.endTime = Date.now();
       this.stats.winner = winner;
       this.stats.endReason = reason;
-      // 在停止前再记录一帧，确保包含获胜信息
-      if (this.replayEnabled) {
-        this.recordFrame();
-      }
+      // 结束帧由 step() 在检查结束条件后统一记录，确保包含获胜信息且不重复序列化
       this.stop();
     }
   }
@@ -839,6 +867,8 @@ class Simulation {
    * 实体序列化：推演状态与回放帧共用，保证回放时各面板/视图看到的数据与推演完全一致
    */
   serializeEntity(e) {
+    const tf = this._transform(e);
+    const hp = this._health(e);
     return {
       id: e.id,
       name: e.name,
@@ -847,13 +877,13 @@ class Simulation {
       visual: e.visual,
       type: e.type,
       category: e.category,
-      x: Math.round(e.x),
-      y: Math.round(e.y),
-      z: Math.round(e.z || 0),
-      heading: Math.round(e.heading * 10) / 10,
-      speed: Math.round(Math.hypot(e.vx || 0, e.vy || 0) * 10) / 10,
-      hp: Math.round(e.hp),
-      maxHp: e.maxHp,
+      x: Math.round(tf.x),
+      y: Math.round(tf.y),
+      z: Math.round(tf.z || 0),
+      heading: Math.round(tf.heading * 10) / 10,
+      speed: Math.round(Math.hypot(tf.vx || 0, tf.vy || 0) * 10) / 10,
+      hp: Math.round(hp.hp),
+      maxHp: hp.maxHp,
       range: e.range,
       vision: e.vision,
       detection: e.detection,
@@ -870,12 +900,17 @@ class Simulation {
     };
   }
 
-  recordFrame() {
+  /**
+   * 记录一帧回放：可传入已序列化的实体列表以复用 getState 的结果，避免重复序列化
+   */
+  recordFrame(serializedEntities = null) {
     const frame = {
       time: this.time,
       stepCount: this.stepCount,
       duelMode: this.duelMode,
-      entities: this.entities.map(e => this.serializeEntity(e)),
+      entities: Array.isArray(serializedEntities)
+        ? serializedEntities
+        : this.entities.map(e => this.serializeEntity(e)),
       combatEvents: this.blackboard.combatEvents || [],  // 保存战斗事件
       stats: { ...this.stats },
       // 空战对决：回放帧附带态势、导弹与航迹快照（与 getState 保持一致）
@@ -899,8 +934,8 @@ class Simulation {
     this.onTick = onTick;
 
     this.intervalId = setInterval(() => {
-      this.step();
-      if (this.onTick) this.onTick();
+      const state = this.step();
+      if (this.onTick) this.onTick(state);
     }, this.tickRate);
   }
 
@@ -932,9 +967,7 @@ class Simulation {
         height: this.terrain.height,
         resolution: this.terrain.resolution,
         cols: this.terrain.cols,
-        rows: this.terrain.rows,
-        // 只发送地形类型数据（高程数据可以单独请求）
-        terrainType: Array.from(this.terrain.terrainType)
+        rows: this.terrain.rows
       } : null
     };
   }
@@ -944,21 +977,10 @@ class Simulation {
     return this.replay;
   }
 
-  // 导出完整状态
-  exportState() {
-    return {
-      time: this.time,
-      entities: this.entities,
-      terrain: this.terrain.exportTerrain(),
-      stats: this.stats,
-      replay: this.replay
-    };
-  }
-
   // 命令实体移动
   commandMove(entityId, targetX, targetY) {
     const entity = this.entities.find(e => e.id === entityId);
-    if (!entity || entity.hp <= 0) return false;
+    if (!entity || this._health(entity).hp <= 0) return false;
 
     entity.moveTarget = { x: targetX, y: targetY };
     entity.attackTarget = null;
@@ -973,7 +995,7 @@ class Simulation {
     const entity = this.entities.find(e => e.id === entityId);
     const target = this.entities.find(e => e.id === targetId);
 
-    if (!entity || !target || entity.hp <= 0 || target.hp <= 0) return false;
+    if (!entity || !target || this._health(entity).hp <= 0 || this._health(target).hp <= 0) return false;
     if (entity.side === target.side) return false;
 
     entity.attackTarget = target;
@@ -987,11 +1009,12 @@ class Simulation {
   // 命令实体原地部署/固守
   commandHold(entityId) {
     const entity = this.entities.find(e => e.id === entityId);
-    if (!entity || entity.hp <= 0) return false;
+    if (!entity || this._health(entity).hp <= 0) return false;
 
     entity.moveTarget = null;
     entity.attackTarget = null;
-    entity.holdPosition = { x: entity.x, y: entity.y };
+    const tf = this._transform(entity);
+    entity.holdPosition = { x: tf.x, y: tf.y };
     entity.aiOverride = true;
     entity.status = 'deployed';
 
@@ -1032,6 +1055,8 @@ class Simulation {
   getEntityDetails(entityId) {
     const entity = this.entities.find(e => e.id === entityId);
     if (!entity) return null;
+    const tf = this._transform(entity);
+    const hp = this._health(entity);
 
     return {
       id: entity.id,
@@ -1041,14 +1066,14 @@ class Simulation {
       status: entity.status,
 
       // 位置信息
-      x: Math.round(entity.x),
-      y: Math.round(entity.y),
-      heading: Math.round(entity.heading * 10) / 10,
+      x: Math.round(tf.x),
+      y: Math.round(tf.y),
+      heading: Math.round(tf.heading * 10) / 10,
 
       // 生命值
-      hp: Math.round(entity.hp),
-      maxHp: entity.maxHp,
-      hpPercent: Math.round((entity.hp / entity.maxHp) * 100),
+      hp: Math.round(hp.hp),
+      maxHp: hp.maxHp,
+      hpPercent: Math.round((hp.hp / hp.maxHp) * 100),
 
       // 移动能力
       speed: entity.speed,
@@ -1089,8 +1114,8 @@ class Simulation {
         detectedContacts: entity.detectedContacts?.map(c => ({
           id: c.id,
           type: c.equipmentType,
-          distance: Math.round(Math.hypot(c.x - entity.x, c.y - entity.y)),
-          bearing: Math.round(Math.atan2(c.y - entity.y, c.x - entity.x) * 180 / Math.PI)
+          distance: Math.round(Math.hypot(c.x - tf.x, c.y - tf.y)),
+          bearing: Math.round(Math.atan2(c.y - tf.y, c.x - tf.x) * 180 / Math.PI)
         })) || []
       }
     };

@@ -12,10 +12,10 @@ class SceneAdapter {
     this.scene.updateEntities(entities, !!options.showLabels, !!options.showRange);
   }
 
-  select(entityId) {
+  select(entityId, options = {}) {
     if (!this.scene) return;
     if (typeof this.scene.highlightEntity === 'function') {
-      this.scene.highlightEntity(entityId);
+      this.scene.highlightEntity(entityId, !!options.openPopup);
     }
   }
 
@@ -23,6 +23,8 @@ class SceneAdapter {
     if (!this.scene || !entity) return;
     if (typeof this.scene.focusEntity === 'function') {
       this.scene.focusEntity(entity);
+    } else if (typeof this.scene.focusOnPosition === 'function') {
+      this.scene.focusOnPosition(entity.x, entity.y, entity.z || 0, 1500);
     }
   }
 
@@ -37,7 +39,9 @@ class SceneAdapter {
   }
 
   dispose() {
-    if (this.scene && typeof this.scene.dispose === 'function') this.scene.dispose();
+    if (!this.scene) return;
+    if (typeof this.scene.dispose === 'function') this.scene.dispose();
+    else if (typeof this.scene.destroy === 'function') this.scene.destroy();
   }
 }
 

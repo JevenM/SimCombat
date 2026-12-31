@@ -5,11 +5,21 @@
 const { isAirEntity } = require('../../data/equipment/Database');
 
 class MovementSystem {
-  constructor(terrain) {
+  constructor(terrain, world = null) {
     this.terrain = terrain;
+    this.world = world;
     this.formations = new Map(); // formationId -> Formation
     // 空战对决模式下，空中单位由 AirCombatSystem 接管（此处跳过，避免重复积分）
     this.airDrivenExternally = false;
+  }
+
+  /** 组件访问：已挂接实体直接操作 Transform / Health 组件，普通对象回退为自身 */
+  _transform(entity) {
+    return this.world ? this.world.getTransform(entity) : entity;
+  }
+
+  _health(entity) {
+    return this.world ? this.world.getHealth(entity) : entity;
   }
 
   // 更新所有单位运动
@@ -18,9 +28,11 @@ class MovementSystem {
     this.updateFormations(entities);
 
     for (const entity of entities) {
-      if (entity.hp <= 0) continue;
+      const hp = this._health(entity);
+      if (hp.hp <= 0) continue;
+      const tf = this._transform(entity);
       if (this.airDrivenExternally && isAirEntity(entity)) continue;
-      if (!entity.vx && !entity.vy && !entity.moveTarget) continue;
+      if (!tf.vx && !tf.vy && !entity.moveTarget) continue;
 
       // 编队领导移动
       if (entity.formationId && !entity.isFormationLeader) {
@@ -40,10 +52,10 @@ class MovementSystem {
         entity.fuel -= (entity.fuelConsumption || 0) * dt;
         if (entity.fuel <= 0) {
           entity.fuel = 0;
-          entity.vx = 0;
-          entity.vy = 0;
+          tf.vx = 0;
+          tf.vy = 0;
           if (isAirEntity(entity)) {
-            entity.hp = 0; // 燃油耗尽坠毁
+            hp.hp = 0; // 燃油耗尽坠毁
             entity.status = 'destroyed';
           }
         }
@@ -69,7 +81,8 @@ class MovementSystem {
   }
 
   moveEntity(entity, dt) {
-    if (!entity.moveTarget && !entity.vx && !entity.vy) return;
+    const tf = this._transform(entity);
+    if (!entity.moveTarget && !tf.vx && !tf.vy) return;
 
     if (entity.moveTarget) {
       // 目标发生变化时清除旧路径，避免沿过期路径行走
@@ -84,9 +97,9 @@ class MovementSystem {
 
       // 无路径且直线路径被地形阻挡时，用 A* 生成绕行路径（建筑/水域避障）
       if (!entity.path && mobility !== 'flight' &&
-          !this.hasClearLine(entity.x, entity.y, entity.moveTarget.x, entity.moveTarget.y, mobility)) {
+          !this.hasClearLine(tf.x, tf.y, entity.moveTarget.x, entity.moveTarget.y, mobility)) {
         const path = this.terrain.findPath(
-          entity.x, entity.y, entity.moveTarget.x, entity.moveTarget.y, mobility
+          tf.x, tf.y, entity.moveTarget.x, entity.moveTarget.y, mobility
         );
         if (path && path.length > 1) {
           entity.path = path;
@@ -98,11 +111,11 @@ class MovementSystem {
       // 路径跟随：推进到下一个航点
       if (entity.path && entity.path.length > 1) {
         let nextWaypoint = entity.path[entity.pathIndex] || entity.path[entity.path.length - 1];
-        let wpdist = Math.hypot(nextWaypoint.x - entity.x, nextWaypoint.y - entity.y);
+        let wpdist = Math.hypot(nextWaypoint.x - tf.x, nextWaypoint.y - tf.y);
         while (wpdist < 20 && entity.pathIndex < entity.path.length - 1) {
           entity.pathIndex++;
           nextWaypoint = entity.path[entity.pathIndex];
-          wpdist = Math.hypot(nextWaypoint.x - entity.x, nextWaypoint.y - entity.y);
+          wpdist = Math.hypot(nextWaypoint.x - tf.x, nextWaypoint.y - tf.y);
         }
         if (entity.pathIndex >= entity.path.length - 1 && wpdist < 20) {
           // 抵达终点
@@ -110,8 +123,8 @@ class MovementSystem {
           entity.pathIndex = 0;
           entity.pathTarget = null;
           entity.moveTarget = null;
-          entity.vx = 0;
-          entity.vy = 0;
+          tf.vx = 0;
+          tf.vy = 0;
           entity.status = 'idle';
           return;
         }
@@ -119,72 +132,72 @@ class MovementSystem {
       }
 
       // 基于当前（可能是路径点的）目标计算速度向量
-      const dx = entity.moveTarget.x - entity.x;
-      const dy = entity.moveTarget.y - entity.y;
+      const dx = entity.moveTarget.x - tf.x;
+      const dy = entity.moveTarget.y - tf.y;
       const dist = Math.hypot(dx, dy);
 
       if (dist < 5) {
         entity.moveTarget = null;
-        entity.vx = 0;
-        entity.vy = 0;
+        tf.vx = 0;
+        tf.vy = 0;
         return;
       }
 
       // 计算最大速度 (km/h 转换为 m/s，假设 dt=1s)
       const terrainMod = this.terrain.getMovementSpeedModifier(
-        entity.x, entity.y, mobility
+        tf.x, tf.y, mobility
       );
       // 注意: entity.speed 是 km/h，需要转换为 m/s，然后乘以 dt(秒)
       const maxSpeed = ((entity.speed || 10) * 1000 / 3600) * terrainMod; // 转换为 m/s
 
       // 设置速度向量 (m/s)
-      entity.vx = (dx / dist) * maxSpeed;
-      entity.vy = (dy / dist) * maxSpeed;
+      tf.vx = (dx / dist) * maxSpeed;
+      tf.vy = (dy / dist) * maxSpeed;
 
       // 立即更新航向
-      entity.heading = (Math.atan2(entity.vy, entity.vx) * 180 / Math.PI + 360) % 360;
+      tf.heading = (Math.atan2(tf.vy, tf.vx) * 180 / Math.PI + 360) % 360;
     }
 
     // 应用速度
-    const actualVx = entity.vx * dt;
-    const actualVy = entity.vy * dt;
+    const actualVx = tf.vx * dt;
+    const actualVy = tf.vy * dt;
 
     // 更新航向（角度，0-360度）
-    if (entity.vx !== 0 || entity.vy !== 0) {
-      entity.heading = (Math.atan2(entity.vy, entity.vx) * 180 / Math.PI + 360) % 360;
+    if (tf.vx !== 0 || tf.vy !== 0) {
+      tf.heading = (Math.atan2(tf.vy, tf.vx) * 180 / Math.PI + 360) % 360;
     }
 
     // 检查新位置是否可通行（空中单位直接放行）
-    const newX = entity.x + actualVx;
-    const newY = entity.y + actualVy;
+    const newX = tf.x + actualVx;
+    const newY = tf.y + actualVy;
 
     // 按机动类型检查地形通行：空中任意，舰艇仅水域，地面单位不能入水
     const mobility = entity.mobilityType || 'wheeled';
     const passable = this.terrain.isPassableFor(newX, newY, mobility);
 
     if (passable) {
-      entity.x = newX;
-      entity.y = newY;
+      tf.x = newX;
+      tf.y = newY;
     } else {
-      const horizPass = this.terrain.isPassableFor(newX, entity.y, mobility);
-      const vertPass = this.terrain.isPassableFor(entity.x, newY, mobility);
+      const horizPass = this.terrain.isPassableFor(newX, tf.y, mobility);
+      const vertPass = this.terrain.isPassableFor(tf.x, newY, mobility);
 
-      if (horizPass) entity.x = newX;
-      if (vertPass) entity.y = newY;
+      if (horizPass) tf.x = newX;
+      if (vertPass) tf.y = newY;
 
       if (!horizPass && !vertPass) {
-        entity.vx = 0;
-        entity.vy = 0;
+        tf.vx = 0;
+        tf.vy = 0;
       }
     }
 
     // 边界限制
-    entity.x = Math.max(0, Math.min(this.terrain.width, entity.x));
-    entity.y = Math.max(0, Math.min(this.terrain.height, entity.y));
+    tf.x = Math.max(0, Math.min(this.terrain.width, tf.x));
+    tf.y = Math.max(0, Math.min(this.terrain.height, tf.y));
 
     // 同步高度（空中与海上单位由各自系统维护高度）
     if (!isAirEntity(entity) && entity.type !== 'naval') {
-      entity.z = this.terrain.getElevation(entity.x, entity.y) + (entity.height || 0);
+      tf.z = this.terrain.getElevation(tf.x, tf.y) + (entity.height || 0);
     }
   }
 
@@ -198,9 +211,10 @@ class MovementSystem {
 
     // 计算编队中的相对目标位置
     const offset = this.getFormationOffset(entity);
+    const leaderTf = this._transform(leader);
 
     // 考虑领导朝向的偏移
-    const leaderDir = Math.atan2(leader.vy || 0.01, leader.vx || 1);
+    const leaderDir = Math.atan2(leaderTf.vy || 0.01, leaderTf.vx || 1);
     const cos = Math.cos(leaderDir);
     const sin = Math.sin(leaderDir);
 
@@ -210,8 +224,8 @@ class MovementSystem {
     };
 
     entity.moveTarget = {
-      x: leader.x + rotatedOffset.x,
-      y: leader.y + rotatedOffset.y
+      x: leaderTf.x + rotatedOffset.x,
+      y: leaderTf.y + rotatedOffset.y
     };
 
     this.moveEntity(entity, dt);
@@ -310,18 +324,19 @@ class MovementSystem {
 
   // 更新高度（空中单位）
   updateAltitude(entity, dt) {
+    const tf = this._transform(entity);
     if (entity.targetAltitude !== undefined) {
-      const diff = entity.targetAltitude - entity.z;
+      const diff = entity.targetAltitude - tf.z;
       const climbRate = 50 * dt; // m/s
 
       if (Math.abs(diff) < climbRate) {
-        entity.z = entity.targetAltitude;
+        tf.z = entity.targetAltitude;
       } else {
-        entity.z += Math.sign(diff) * climbRate;
+        tf.z += Math.sign(diff) * climbRate;
       }
 
       // 高度限制
-      entity.z = Math.max(0, Math.min(entity.maxAltitude || 10000, entity.z));
+      tf.z = Math.max(0, Math.min(entity.maxAltitude || 10000, tf.z));
     }
   }
 
@@ -333,12 +348,14 @@ class MovementSystem {
     const avoidanceRadius = 30;
     let avoidX = 0;
     let avoidY = 0;
+    const tf = this._transform(entity);
 
     for (const other of allEntities) {
-      if (other.id === entity.id || other.hp <= 0) continue;
+      if (other.id === entity.id || this._health(other).hp <= 0) continue;
+      const otherTf = this._transform(other);
 
-      const dx = entity.x - other.x;
-      const dy = entity.y - other.y;
+      const dx = tf.x - otherTf.x;
+      const dy = tf.y - otherTf.y;
       const dist = Math.hypot(dx, dy);
 
       if (dist < avoidanceRadius && dist > 0) {
@@ -351,8 +368,8 @@ class MovementSystem {
 
     // 应用回避力
     if (avoidX !== 0 || avoidY !== 0) {
-      entity.x += avoidX * 5;
-      entity.y += avoidY * 5;
+      tf.x += avoidX * 5;
+      tf.y += avoidY * 5;
     }
   }
 

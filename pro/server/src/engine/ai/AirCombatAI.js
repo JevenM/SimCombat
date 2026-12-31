@@ -33,12 +33,21 @@ const MANEUVER_LABELS = {
 };
 
 class AirCombatAI {
-  constructor(terrain) {
+  constructor(terrain, world = null) {
     this.terrain = terrain;
+    this.world = world;
     this.memories = new Map(); // entityId -> 战术记忆
     this.style = 'balanced';   // aggressive | balanced | defensive
     this.policy = 'rule';      // rule | hybrid | rl（rl/hybrid 由 Q-learning 策略选机动）
     this.rl = null;            // BFMPolicy 实例（按需加载）
+  }
+
+  _transform(entity) {
+    return this.world ? this.world.getTransform(entity) : entity;
+  }
+
+  _health(entity) {
+    return this.world ? this.world.getHealth(entity) : entity;
   }
 
   reset() {
@@ -88,8 +97,10 @@ class AirCombatAI {
    * 计算机空战态势
    */
   computeSituation(self, target) {
-    const dx = target.x - self.x;
-    const dy = target.y - self.y;
+    const selfTf = this._transform(self);
+    const targetTf = this._transform(target);
+    const dx = targetTf.x - selfTf.x;
+    const dy = targetTf.y - selfTf.y;
     const dist = Math.max(1, Math.hypot(dx, dy));
     const bearing = norm360(Math.atan2(dy, dx) * 180 / Math.PI);
 
@@ -97,10 +108,10 @@ class AirCombatAI {
     const ux = dx / dist;
     const uy = dy / dist;
 
-    const myVelX = Math.cos(self.heading * Math.PI / 180) * (self.speedMs || 200);
-    const myVelY = Math.sin(self.heading * Math.PI / 180) * (self.speedMs || 200);
-    const tgVelX = Math.cos(target.heading * Math.PI / 180) * (target.speedMs || 200);
-    const tgVelY = Math.sin(target.heading * Math.PI / 180) * (target.speedMs || 200);
+    const myVelX = Math.cos(selfTf.heading * Math.PI / 180) * (self.speedMs || 200);
+    const myVelY = Math.sin(selfTf.heading * Math.PI / 180) * (self.speedMs || 200);
+    const tgVelX = Math.cos(targetTf.heading * Math.PI / 180) * (target.speedMs || 200);
+    const tgVelY = Math.sin(targetTf.heading * Math.PI / 180) * (target.speedMs || 200);
 
     // 接近率：双方速度在 LOS 上的投影之差
     const closing = (myVelX - tgVelX) * ux + (myVelY - tgVelY) * uy;
@@ -111,14 +122,14 @@ class AirCombatAI {
       dist,
       bearing,
       closing,
-      altDiff: (target.z || 0) - (self.z || 0),
-      targetAltitude: target.z || 0,
+      altDiff: (targetTf.z || 0) - (selfTf.z || 0),
+      targetAltitude: targetTf.z || 0,
       // 我方机头偏离目标的夹角
-      myATA: absDiff(self.heading, bearing),
+      myATA: absDiff(selfTf.heading, bearing),
       // 目标相对我方的进入角：0=我在其尾后，180=对头
-      AA: absDiff(target.heading, bearing),
+      AA: absDiff(targetTf.heading, bearing),
       // 目标机头对准我的程度
-      enemyATA: absDiff(target.heading, bearing + 180)
+      enemyATA: absDiff(targetTf.heading, bearing + 180)
     };
   }
 
@@ -138,7 +149,9 @@ class AirCombatAI {
    * 追击/占位时的目标高度（相对目标机偏移）
    */
   chaseAltitude(entity, target, offset = 0) {
-    const targetAlt = target ? (target.z || entity.height || 5000) : (entity.height || 5000);
+    const targetAlt = target
+      ? (this._transform(target).z || entity.height || 5000)
+      : (entity.height || 5000);
     return this.clampAltitude(entity, targetAlt + offset);
   }
 
@@ -146,11 +159,13 @@ class AirCombatAI {
    * 计算拦截点的最优航向（前置量修正）
    */
   interceptHeading(self, target, projectileSpeed) {
-    const dist = Math.hypot(target.x - self.x, target.y - self.y);
+    const selfTf = this._transform(self);
+    const targetTf = this._transform(target);
+    const dist = Math.hypot(targetTf.x - selfTf.x, targetTf.y - selfTf.y);
     const time = Math.min(8, dist / Math.max(120, projectileSpeed));
-    const aimX = target.x + (target.vx || 0) * time;
-    const aimY = target.y + (target.vy || 0) * time;
-    return norm360(Math.atan2(aimY - self.y, aimX - self.x) * 180 / Math.PI);
+    const aimX = targetTf.x + (targetTf.vx || 0) * time;
+    const aimY = targetTf.y + (targetTf.vy || 0) * time;
+    return norm360(Math.atan2(aimY - selfTf.y, aimX - selfTf.x) * 180 / Math.PI);
   }
 
   /**
@@ -163,12 +178,13 @@ class AirCombatAI {
 
     const cx = w / 2;
     const cy = h / 2;
-    const towardCenter = norm360(Math.atan2(cy - entity.y, cx - entity.x) * 180 / Math.PI);
-    const nearEdge = entity.x < margin || entity.y < margin || entity.x > w - margin || entity.y > h - margin;
+    const tf = this._transform(entity);
+    const towardCenter = norm360(Math.atan2(cy - tf.y, cx - tf.x) * 180 / Math.PI);
+    const nearEdge = tf.x < margin || tf.y < margin || tf.x > w - margin || tf.y > h - margin;
 
     return {
-      desiredHeading: nearEdge ? towardCenter : norm360(entity.heading + 25 * dt * memory.turnBias),
-      desiredAltitude: entity.targetAltitude || entity.z || 5000,
+      desiredHeading: nearEdge ? towardCenter : norm360(tf.heading + 25 * dt * memory.turnBias),
+      desiredAltitude: entity.targetAltitude || tf.z || 5000,
       throttle: 1,
       evasive: false,
       fireCannon: false,
@@ -196,7 +212,7 @@ class AirCombatAI {
     // RL 动作保持计时
     memory.rlHoldSec = Math.max(0, (memory.rlHoldSec || 0) - dt);
 
-    const baseHeading = entity.heading;
+    const baseHeading = this._transform(entity).heading;
     const maxAlt = entity.maxAltitude || 18000;
     const cmd = {
       desiredHeading: baseHeading,
@@ -210,7 +226,7 @@ class AirCombatAI {
       state: 'cruise'
     };
 
-    if (!target || target.hp <= 0) {
+    if (!target || this._health(target).hp <= 0) {
       return this.patrolCommand(entity, memory, dt);
     }
 
@@ -231,13 +247,14 @@ class AirCombatAI {
       memory.lockTime = 0;
 
       // 侧转：把导弹放到 3/9 点位，最大化 LOS 角速度
-      const missileBearing = norm360(Math.atan2(threat.missile.y - entity.y, threat.missile.x - entity.x) * 180 / Math.PI);
+      const entityTf = this._transform(entity);
+      const missileBearing = norm360(Math.atan2(threat.missile.y - entityTf.y, threat.missile.x - entityTf.x) * 180 / Math.PI);
       const sideOptions = [90, -90].map(off => norm360(missileBearing + off));
       const desired = Math.abs(angleDiff(sideOptions[0], baseHeading)) <= Math.abs(angleDiff(sideOptions[1], baseHeading))
         ? sideOptions[0] : sideOptions[1];
 
       cmd.desiredHeading = desired;
-      cmd.desiredAltitude = this.clampAltitude(entity, (entity.z || 5000) - 600);
+      cmd.desiredAltitude = this.clampAltitude(entity, (entityTf.z || 5000) - 600);
       cmd.throttle = 1;
       cmd.evasive = true;
       cmd.state = 'evade_missile';
@@ -307,10 +324,11 @@ class AirCombatAI {
     const cross = memory.turnBias;
     const enemyBearing = norm360(sit.bearing + 180); // 敌机相对我的方位
     const desiredLead = this.interceptHeading(entity, target, 1400);
-    const myAlt = entity.z || 5000;
+    const myAlt = this._transform(entity).z || 5000;
+    const targetTf = this._transform(target);
 
     let desired = desiredLead;
-    let altitude = this.clampAltitude(entity, target.z || 5000);
+    let altitude = this.clampAltitude(entity, targetTf.z || 5000);
     let evasive = false;
 
     switch (action) {
@@ -357,7 +375,7 @@ class AirCombatAI {
       case 'lead_pursuit':
       default:
         desired = desiredLead;
-        altitude = this.clampAltitude(entity, target.z || 5000);
+        altitude = this.clampAltitude(entity, targetTf.z || 5000);
         break;
     }
 
@@ -388,9 +406,10 @@ class AirCombatAI {
   }
 
   pickMostDangerous(entity, missiles) {
+    const entityTf = this._transform(entity);
     let worst = null;
     for (const m of missiles || []) {
-      const dist = Math.hypot(m.x - entity.x, m.y - entity.y);
+      const dist = Math.hypot(m.x - entityTf.x, m.y - entityTf.y);
       const timeToImpact = dist / Math.max(100, m.speed);
       if (!worst || timeToImpact < worst.timeToImpact) {
         worst = { missile: m, dist, timeToImpact };
@@ -411,20 +430,21 @@ class AirCombatAI {
     let altitude;
     let maneuver;
 
+    const entityTf = this._transform(entity);
     if (sit.dist < 900) {
       // 极近距：桶滚 / 破S —— 大幅改变机头指向并保持能量
       desired = norm360(enemyBearing + 110 * cross);
-      altitude = this.clampAltitude(entity, (entity.z || 5000) - 400 * (Math.random() < 0.5 ? 1 : -1));
+      altitude = this.clampAltitude(entity, (entityTf.z || 5000) - 400 * (Math.random() < 0.5 ? 1 : -1));
       maneuver = Math.random() < 0.5 ? 'barrel_roll_defense' : 'split_s';
     } else if (sit.dist < 2200) {
       // 中近距：防御急转（向敌机航向垂直方向切半径）
       desired = norm360(enemyBearing + 95 * cross);
-      altitude = this.clampAltitude(entity, (entity.z || 5000) + (sit.altDiff > 0 ? 300 : -300));
+      altitude = this.clampAltitude(entity, (entityTf.z || 5000) + (sit.altDiff > 0 ? 300 : -300));
       maneuver = 'break_turn';
     } else {
       // 远距离威胁：防御盘旋 + 拉开或压缩距离
       desired = norm360(enemyBearing + 70 * cross);
-      altitude = this.clampAltitude(entity, entity.z || 5000);
+      altitude = this.clampAltitude(entity, entityTf.z || 5000);
       maneuver = 'defensive_spiral';
     }
 
@@ -497,22 +517,24 @@ class AirCombatAI {
 
     // ---------- 航炮缠斗 ----------
     const desiredLead = this.interceptHeading(entity, target, 1400); // 航炮弹丸初速
+    const entityTf = this._transform(entity);
+    const targetTf = this._transform(target);
     let desired = desiredLead;
-    let altitude = this.clampAltitude(entity, target.z || 5000);
+    let altitude = this.clampAltitude(entity, targetTf.z || 5000);
     let maneuver = 'lead_pursuit';
 
     // 冲过头保护：距离很近且接近率高 → 高悠悠（抬机头爬升，保持滞后优势）
     if (sit.dist < 800 && sit.closing > 260) {
       desired = norm360(sit.bearing + 18 * memory.turnBias);
-      altitude = this.clampAltitude(entity, (entity.z || 5000) + 700);
+      altitude = this.clampAltitude(entity, (entityTf.z || 5000) + 700);
       maneuver = 'high_yoyo';
     } else if (sit.dist < cannon.range * 1.6 && sit.closing < 40 && sit.dist > 500) {
       // 追不上：低悠悠俯冲换速度
-      altitude = this.clampAltitude(entity, (entity.z || 5000) - 500);
+      altitude = this.clampAltitude(entity, (entityTf.z || 5000) - 500);
       maneuver = 'low_yoyo';
     } else if (sit.myATA > 70) {
       desired = desiredLead;
-      altitude = this.clampAltitude(entity, (entity.z || 5000) + 300);
+      altitude = this.clampAltitude(entity, (entityTf.z || 5000) + 300);
       maneuver = 'lag_pursuit';
     }
 
