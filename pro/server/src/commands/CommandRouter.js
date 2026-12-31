@@ -7,6 +7,8 @@ const ALL_PHASES = ['editing', 'running', 'replay', 'finished'];
 const EDITING_PHASES = ['editing', 'finished'];
 const LIVE_PHASES = ['editing', 'running', 'finished'];
 const REPLAY_PHASES = ['replay', 'editing'];
+// 推演结束（finished）后仍需支持在结果弹窗中直接查看/加载自动归档的回放
+const LOAD_REPLAY_PHASES = ['editing', 'finished', 'replay'];
 
 const KNOWN_COMMANDS = new Set([
   'start', 'stop', 'step', 'init', 'loadScenario',
@@ -18,7 +20,7 @@ const KNOWN_COMMANDS = new Set([
   'setSmartAI', 'setAITacticalStyle', 'setAIAggression', 'setAIFormation',
   'setLearningEnabled', 'getLearningReport', 'getEntityDetails',
   'setEntityPath', 'setEntityAI',
-  'saveReplay', 'listReplays', 'loadReplay', 'deleteReplay', 'replay', 'replayExit',
+  'saveReplay', 'listReplays', 'replayInfo', 'loadReplay', 'deleteReplay', 'replay', 'replayExit',
   'getTerrain', 'getState', 'setTerrainPreset', 'reset', 'loadSampleScenario', 'clearAllEntities'
 ]);
 
@@ -29,7 +31,7 @@ const EDITING_COMMANDS = new Set([
   'loadSampleScenario', 'clearAllEntities', 'stopDuel'
 ]);
 
-const TERRAIN_PRESETS = ['mixed', 'plain', 'mountain', 'urban', 'desert'];
+const TERRAIN_PRESETS = ['mixed', 'plain', 'mountain', 'urban', 'desert', 'real'];
 
 /**
  * 声明式阶段门禁：命令 -> 允许执行的阶段
@@ -76,7 +78,8 @@ const PHASE_RULES = {
   getEntityDetails: LIVE_PHASES,
   saveReplay: LIVE_PHASES,
   listReplays: ALL_PHASES,
-  loadReplay: REPLAY_PHASES,
+  replayInfo: ALL_PHASES,
+  loadReplay: LOAD_REPLAY_PHASES,
   deleteReplay: LIVE_PHASES,
   replay: LIVE_PHASES,
   replayExit: REPLAY_PHASES,
@@ -169,6 +172,7 @@ function validateCommand(data, sim) {
       break;
     case 'loadReplay':
     case 'deleteReplay':
+    case 'replayInfo':
     case 'saveReplay':
       if (!data.name) return fail('缺少回放名称');
       break;
@@ -198,6 +202,7 @@ module.exports = {
   EDITING_PHASES,
   LIVE_PHASES,
   REPLAY_PHASES,
+  LOAD_REPLAY_PHASES,
   KNOWN_COMMANDS,
   EDITING_COMMANDS,
   PHASE_RULES,

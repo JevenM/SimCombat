@@ -163,6 +163,83 @@ test('回放阶段拒绝编辑命令，退出后恢复', () => {
   assert.equal(allowed.ok, true);
 });
 
+test('推演结束阶段仍允许查看回放与查询回放', () => {
+  const Simulation = require('../src/engine/Simulation');
+  const sim = new Simulation();
+  sim.stats.endTime = Date.now();
+  sim.stats.winner = 'red';
+  assert.equal(sim.phaseState.get(), 'finished');
+  assert.equal(validateCommand({ cmd: 'loadReplay', name: 'r1' }, sim).ok, true);
+  assert.equal(validateCommand({ cmd: 'listReplays' }, sim).ok, true);
+  assert.equal(validateCommand({ cmd: 'replayInfo', name: 'r1' }, sim).ok, true);
+  assert.equal(validateCommand({ cmd: 'replayInfo' }, sim).ok, false);
+  assert.equal(validateCommand({ cmd: 'deleteReplay', name: 'r1' }, sim).ok, true);
+  // 运行中仍拒绝直接加载回放，避免误切换
+  sim.isRunning = true;
+  assert.equal(validateCommand({ cmd: 'loadReplay', name: 'r1' }, sim).ok, false);
+});
+
+test('开放 DEM 实景地形预设可离线加载并保留真实地形特征', () => {
+  const TerrainManager = require('../src/engine/TerrainManager');
+  const tm = new TerrainManager(10000, 10000, 50);
+  tm.generatePreset('real');
+  assert.equal(tm.cols, 200);
+  assert.equal(tm.rows, 200);
+  const types = new Set(tm.terrainType);
+  assert.ok(types.has(0) && types.has(1) && types.has(3), '真实地形应包含平原、森林与山地');
+  let min = Infinity, max = -Infinity, sum = 0;
+  for (let i = 0; i < tm.elevation.length; i++) {
+    const e = tm.elevation[i];
+    if (e < min) min = e;
+    if (e > max) max = e;
+    sum += e;
+  }
+  assert.ok(min >= 0, '高程不可为负');
+  assert.ok(max > 120 && max <= 310, `真实地形应有明显高差，实际 max=${max}`);
+  assert.ok(sum / tm.elevation.length > 10, '平均高程应大于低地基准');
+  assert.ok(tm.presetMeta && /Mapzen|Terrain Tiles/i.test(tm.presetMeta.source || ''), '应保留开放数据来源元信息');
+
+  // 不同分辨率（默认 100×100）应自动重采样
+  const small = new TerrainManager();
+  small.generatePreset('real');
+  assert.equal(small.cols, 100);
+  assert.ok(small.elevation.some(v => v > 100));
+
+  const ok = validateCommand({ cmd: 'setTerrainPreset', preset: 'real' }, { isRunning: false });
+  assert.equal(ok.ok, true);
+});
+
+test('程序化预设：五种地形均具备自然地物组合与合理起伏', () => {
+  const T = new TerrainManager(10000, 10000, 50).TERRAIN_TYPES;
+  const cases = [
+    { preset: 'mixed', required: [T.PLAIN, T.FOREST, T.MOUNTAIN, T.WATER, T.URBAN, T.DESERT], minMaxElev: 150, maxMaxElev: 400 },
+    { preset: 'plain', required: [T.PLAIN, T.FOREST, T.WATER, T.URBAN], minMaxElev: 20, maxMaxElev: 60 },
+    { preset: 'mountain', required: [T.MOUNTAIN, T.FOREST, T.WATER, T.PLAIN], minMaxElev: 200, maxMaxElev: 420 },
+    { preset: 'urban', required: [T.URBAN, T.PLAIN, T.FOREST, T.WATER], minMaxElev: 4, maxMaxElev: 25 },
+    { preset: 'desert', required: [T.DESERT, T.MOUNTAIN, T.WATER, T.FOREST, T.URBAN], minMaxElev: 80, maxMaxElev: 260 }
+  ];
+  for (const c of cases) {
+    const tm = new TerrainManager(10000, 10000, 50);
+    tm.generatePreset(c.preset);
+    const counts = new Array(7).fill(0);
+    let maxE = 0;
+    let minE = Infinity;
+    for (let i = 0; i < tm.terrainType.length; i++) {
+      counts[tm.terrainType[i]]++;
+      const e = tm.elevation[i];
+      if (e > maxE) maxE = e;
+      if (e < minE) minE = e;
+    }
+    assert.equal(counts.reduce((a, b) => a + b, 0), 40000, `${c.preset} 类型统计应覆盖全部栅格`);
+    for (const type of c.required) {
+      assert.ok(counts[type] > 0, `${c.preset} 应包含地形类型 ${type}`);
+    }
+    assert.ok(minE >= 0 && Number.isFinite(minE), `${c.preset} 高程不可为负`);
+    assert.ok(maxE >= c.minMaxElev && maxE <= c.maxMaxElev, `${c.preset} 最大高程 ${maxE.toFixed(1)} 应在 ${c.minMaxElev}-${c.maxMaxElev}`);
+    assert.ok(tm.presetMeta && tm.presetMeta.procedural === true, `${c.preset} 应标记程序化来源`);
+  }
+});
+
 test('applyTemplate 必须提供想定模板或场景', () => {
   const missing = validateCommand({ cmd: 'applyTemplate' }, { isRunning: false });
   assert.equal(missing.ok, false);

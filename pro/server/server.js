@@ -63,7 +63,8 @@ function loadReplaysFromDisk() {
       replayIndex.set(name, {
         name,
         fileName: file,
-        savedAt: stat.mtime.toISOString()
+        savedAt: stat.mtime.toISOString(),
+        sizeBytes: stat.size
       });
     });
     console.log(`已索引 ${replayIndex.size} 个回放（未加载帧数据）`);
@@ -96,7 +97,8 @@ function saveReplayToDisk(name, replayData) {
     replayIndex.set(name, {
       name,
       fileName,
-      savedAt: stat.mtime.toISOString()
+      savedAt: stat.mtime.toISOString(),
+      sizeBytes: stat.size
     });
     console.log(`回放缓存到磁盘: ${fileName}`);
     return true;
@@ -104,6 +106,44 @@ function saveReplayToDisk(name, replayData) {
     console.error('保存回放文件失败:', err.message);
     return false;
   }
+}
+
+// 按需读取回放摘要信息（用于回放管理“查看”详情）
+function getReplayInfoFromDisk(name) {
+  const entry = replayIndex.get(name);
+  const replayData = readReplayFromDisk(name);
+  if (!entry || !replayData) return null;
+  const frames = Array.isArray(replayData.replay) ? replayData.replay : [];
+  const first = frames[0] || null;
+  const last = frames[frames.length - 1] || null;
+  const finalStats = replayData.finalResult?.stats || last?.stats || replayData.stats || {};
+  return {
+    name,
+    fileName: entry.fileName,
+    savedAt: replayData.savedAt || entry.savedAt,
+    sizeBytes: entry.sizeBytes || 0,
+    frameCount: frames.length,
+    duration: Number(last?.time ?? replayData.finalResult?.time ?? 0),
+    winner: replayData.finalResult?.winner || finalStats.winner || null,
+    endReason: replayData.finalResult?.endReason || finalStats.endReason || null,
+    stats: {
+      redCasualties: finalStats.redCasualties ?? 0,
+      blueCasualties: finalStats.blueCasualties ?? 0,
+      redUnits: finalStats.redUnits ?? 0,
+      blueUnits: finalStats.blueUnits ?? 0,
+      redDamage: Math.round(finalStats.redDamage ?? 0),
+      blueDamage: Math.round(finalStats.blueDamage ?? 0),
+      redValue: finalStats.redValue ?? 0,
+      blueValue: finalStats.blueValue ?? 0
+    },
+    entityCount: Array.isArray(replayData.entities) ? replayData.entities.length : (first?.entities?.length || 0),
+    entities: (Array.isArray(replayData.entities) ? replayData.entities : []).slice(0, 40).map(e => ({
+      id: e.id,
+      name: e.name,
+      side: e.side,
+      equipmentType: e.equipmentType
+    }))
+  };
 }
 
 // 删除磁盘上的回放文件
@@ -229,6 +269,7 @@ function handleCommand(ws, data) {
     broadcastTerrain: (autoShow) => broadcaster.broadcastTerrain(autoShow),
     replayIndex,
     readReplayFromDisk,
+    getReplayInfoFromDisk,
     saveReplayToDisk,
     deleteReplayFromDisk,
     getRLPolicy,

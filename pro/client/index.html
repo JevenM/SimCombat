@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>SimCombat Pro - 军事仿真推演系统</title>
-  <link rel="stylesheet" href="css/style.css?v=20">
+  <link rel="stylesheet" href="css/style.css?v=31">
   <!-- Leaflet CSS（本地 vendor，离线可用） -->
   <link rel="stylesheet" href="vendor/leaflet.css" />
   <!-- Three.js（本地 vendor，离线可用） -->
   <script src="vendor/three.min.js"></script>
-  <script src="vendor/GLTFLoader.js?v=20"></script>
+  <script src="vendor/GLTFLoader.js?v=31"></script>
 </head>
 <body>
   <!-- ====== 顶部栏：全局共用的推演控制 / 视图切换 / 想定文件操作 / 运行状态 ====== -->
@@ -362,6 +362,7 @@
                 <option value="mountain">山地峡谷</option>
                 <option value="urban">城市街区</option>
                 <option value="desert">沙漠绿洲</option>
+                <option value="real" title="基于 Mapzen/AWS Terrain Tiles 开放 DEM 生成的北京西山真实地形（离线内置）">实景地形 · 北京西山（开放 DEM）</option>
               </select>
               <button id="btnApplyTerrain" class="btn btn-small">应用</button>
             </div>
@@ -436,12 +437,27 @@
       <!-- 3D视图 -->
       <div id="view3d" class="view">
         <div class="view3d-hints">
+          <div class="hint-actions">
+            <button type="button" id="btn3dFocusSelected" class="view3d-btn" title="聚焦当前选中单位">🔍 聚焦选中</button>
+            <button type="button" id="btn3dFitAll" class="view3d-btn" title="缩放到全部单位范围">🗺️ 战场总览</button>
+            <button type="button" id="btn3dZoomIn" class="view3d-btn" title="放大 3D 视角">＋ 放大</button>
+            <button type="button" id="btn3dZoomOut" class="view3d-btn" title="缩小 3D 视角">－ 缩小</button>
+          </div>
           <div class="hint-item"><span class="hint-key">🖱️ 左键拖动</span> 旋转视角</div>
           <div class="hint-item"><span class="hint-key">🖱️ 右键拖动</span> 平移视角</div>
-          <div class="hint-item"><span class="hint-key">⚙️ 滚轮</span> 缩放视角</div>
+          <div class="hint-item"><span class="hint-key">⚙️ 滚轮</span> 缩放 / 双击单位聚焦</div>
           <div class="hint-item"><span class="hint-key">👆 点击</span> 选择单位</div>
         </div>
       </div>
+
+      <!-- 地形图例：画布上的当前地形色块说明，随地形与着色模式自动更新 -->
+      <section id="terrainLegend" class="terrain-legend" aria-label="地形色块图例" hidden>
+        <header class="terrain-legend-head">
+          <span class="terrain-legend-title" id="terrainLegendTitle">地形图例</span>
+          <button type="button" id="terrainLegendToggle" class="terrain-legend-toggle" aria-expanded="true" title="收起地形图例">收起</button>
+        </header>
+        <div class="terrain-legend-body" id="terrainLegendBody"></div>
+      </section>
 
       <!-- 阶段提示横幅：运行/回放中解释锁定原因并提供快捷动作 -->
       <div id="phaseBanner" class="phase-banner" role="status" aria-live="polite" hidden>
@@ -458,6 +474,7 @@
           </select>
           <button id="btnLoadReplay" class="replay-btn-text" title="读取并播放选中回放" aria-label="读取并播放回放">📂 读取</button>
           <button id="btnSaveReplay" class="replay-btn-text" title="保存当前推演为回放" aria-label="保存当前推演回放">💾 保存</button>
+          <button id="btnManageReplays" class="replay-btn-text" title="管理已保存的回放文件（查看详情 / 删除）" aria-label="管理回放文件">🗂️ 管理</button>
         </div>
         <div id="replayTransport" class="replay-transport" hidden>
           <button id="replayPlay" title="播放/暂停回放" aria-label="播放或暂停回放">▶</button>
@@ -519,19 +536,11 @@
             <button id="btnNextUnit" class="btn btn-secondary">下一个 ▶</button>
             <button id="btnLocateUnit" class="btn btn-info">🎯 定位</button>
           </div>
+          <p class="picker-hint">点击红/蓝方按钮：切换阵营单位并定位跟随，再次点击同一按钮取消跟随</p>
         </div>
         <div id="selectedEntity">
           <p class="no-selection">💡 选择上方阵营与单位查看实时作战状态<br/>推演与回放中均可切换红蓝方</p>
         </div>
-      </section>
-
-      <section class="panel-section" data-module-id="view-jump">
-        <h3>🔭 视角跳转</h3>
-        <div class="btn-group">
-          <button id="btnViewRed" class="btn btn-danger" style="flex:1">🔴 红方位置</button>
-          <button id="btnViewBlue" class="btn btn-primary" style="flex:1">🔵 蓝方位置</button>
-        </div>
-        <p class="picker-hint">点击跳转并跟随，再次点击取消跟随</p>
       </section>
 
       <section class="panel-section" data-module-id="battle-stats">
@@ -618,6 +627,26 @@
     </aside>
   </div>
 
+  <!-- 回放文件管理：查看详情 / 播放 / 删除 -->
+  <div id="replayManagerModal" class="replay-modal" hidden>
+    <div class="replay-modal-card" role="dialog" aria-modal="true" aria-labelledby="replayManagerTitle">
+      <header class="replay-modal-head">
+        <h3 id="replayManagerTitle">🗂️ 回放文件管理</h3>
+        <button type="button" id="replayManagerClose" class="replay-modal-close" aria-label="关闭回放管理" title="关闭">✕</button>
+      </header>
+      <div class="replay-modal-toolbar">
+        <span id="replayManagerCount">共 0 条回放</span>
+        <button type="button" id="replayManagerRefresh" class="btn btn-secondary btn-small">🔄 刷新</button>
+      </div>
+      <div class="replay-modal-body">
+        <div id="replayManagerList" class="replay-list" aria-label="回放文件列表"></div>
+        <aside id="replayManagerDetail" class="replay-detail" aria-label="回放详情">
+          <div class="replay-detail-empty">选择左侧回放查看详情</div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
   <!-- Leaflet JS（本地 vendor） -->
   <script src="vendor/leaflet.js"></script>
   <!-- Leaflet Polyline Decorator for arrows（本地 vendor） -->
@@ -642,29 +671,31 @@
     })();
   </script>
   <!-- 攻击动画 -->
-  <script src="js/AttackAnimations.js?v=20"></script>
+  <script src="js/AttackAnimations.js?v=31"></script>
   <!-- 共享坐标服务 -->
-  <script src="../shared/CoordinateMath.js?v=20"></script>
+  <script src="../shared/CoordinateMath.js?v=31"></script>
   <!-- 场景抽象 -->
-  <script src="js/scene/SceneAdapter.js?v=20"></script>
-  <script src="js/scene/SceneRegistry.js?v=20"></script>
-  <script src="js/scene/ModelLibrary.js?v=20"></script>
-  <script src="js/scene/TerrainStyler.js?v=20"></script>
+  <script src="js/scene/SceneAdapter.js?v=31"></script>
+  <script src="js/scene/SceneRegistry.js?v=31"></script>
+  <script src="js/scene/ModelLibrary.js?v=31"></script>
+  <script src="js/scene/TerrainStyler.js?v=31"></script>
+  <script src="js/scene/TerrainTextures.js?v=31"></script>
+  <script src="js/scene/TerrainLegend.js?v=31"></script>
   <!-- 客户端核心接缝：事件总线 / 状态 / 命令客户端 / 反馈 / 引导 / 回放 -->
-  <script src="js/core/EventBus.js?v=20"></script>
-  <script src="js/core/AppState.js?v=20"></script>
-  <script src="js/core/CommandClient.js?v=20"></script>
-  <script src="js/core/Toast.js?v=20"></script>
-  <script src="js/core/ReplayController.js?v=20"></script>
-  <script src="js/core/WorkflowGuide.js?v=20"></script>
-  <script src="js/core/SituationPanel.js?v=20"></script>
-  <script src="js/core/DockableModules.js?v=20"></script>
+  <script src="js/core/EventBus.js?v=31"></script>
+  <script src="js/core/AppState.js?v=31"></script>
+  <script src="js/core/CommandClient.js?v=31"></script>
+  <script src="js/core/Toast.js?v=31"></script>
+  <script src="js/core/ReplayController.js?v=31"></script>
+  <script src="js/core/WorkflowGuide.js?v=31"></script>
+  <script src="js/core/SituationPanel.js?v=31"></script>
+  <script src="js/core/DockableModules.js?v=31"></script>
   <!-- 主程序 -->
-  <script src="js/Map2D.js?v=20"></script>
-  <script src="js/View3D.js?v=20"></script>
-  <script src="js/AirDuel.js?v=20"></script>
-  <script src="js/EquipmentPanel.js?v=20"></script>
-  <script src="js/StatsPanel.js?v=20"></script>
-  <script src="js/main.js?v=20"></script>
+  <script src="js/Map2D.js?v=31"></script>
+  <script src="js/View3D.js?v=31"></script>
+  <script src="js/AirDuel.js?v=31"></script>
+  <script src="js/EquipmentPanel.js?v=31"></script>
+  <script src="js/StatsPanel.js?v=31"></script>
+  <script src="js/main.js?v=31"></script>
 </body>
 </html>

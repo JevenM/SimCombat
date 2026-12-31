@@ -51,9 +51,22 @@ function handle(ctx, data) {
     case 'listReplays': {
       const replays = Array.from(ctx.replayIndex.values()).map(entry => ({
         name: entry.name,
-        savedAt: entry.savedAt
+        savedAt: entry.savedAt,
+        sizeBytes: entry.sizeBytes || 0
       }));
       ctx.sendTo(ctx.ws, { type: 'replayList', replays });
+      return { ok: true, silent: true };
+    }
+
+    case 'replayInfo': {
+      const info = data.name && typeof ctx.getReplayInfoFromDisk === 'function'
+        ? ctx.getReplayInfoFromDisk(data.name)
+        : null;
+      if (!info) {
+        ctx.sendTo(ctx.ws, { type: 'error', message: '回放不存在或读取失败: ' + data.name });
+        return { ok: false, silent: true };
+      }
+      ctx.sendTo(ctx.ws, { type: 'replayInfo', info });
       return { ok: true, silent: true };
     }
 

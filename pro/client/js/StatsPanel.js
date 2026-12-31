@@ -7,6 +7,27 @@ class StatsPanel {
     this.maxHistory = 50;
     this.engagementCount = 0;
     this.processedEvents = new Set(); // 记录已处理的战斗事件，避免重复计数
+    this._setupChartResizeObserver();
+  }
+
+  /** 监听伤害曲线画布尺寸变化（模块浮动/缩放/收起展开时重绘并适配分辨率） */
+  _setupChartResizeObserver() {
+    if (typeof ResizeObserver === 'undefined' || typeof document === 'undefined') return;
+    this._chartResizeObserver = new ResizeObserver(() => {
+      const redraw = () => { this._chartRaf = null; this.drawDamageChart(); };
+      if (typeof requestAnimationFrame === 'function') {
+        if (this._chartRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this._chartRaf);
+        this._chartRaf = requestAnimationFrame(redraw);
+      } else {
+        redraw();
+      }
+    });
+    const observe = () => {
+      const canvas = document.getElementById('damageChart');
+      if (canvas) this._chartResizeObserver.observe(canvas);
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(observe);
+    else observe();
   }
 
   update(stats, combatEvents = [], isRunning = false, time = 0) {
@@ -63,11 +84,22 @@ class StatsPanel {
   drawDamageChart() {
     const canvas = document.getElementById('damageChart');
     if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    // 模块收起/隐藏时不绘制，避免写入 0 尺寸
+    if (!rect.width || !rect.height) return;
+
+    const dpr = Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, 2);
+    const cssW = Math.max(40, Math.round(rect.width));
+    const cssH = Math.max(20, Math.round(rect.height));
+    const bufW = Math.round(cssW * dpr);
+    const bufH = Math.round(cssH * dpr);
+    if (canvas.width !== bufW) canvas.width = bufW;
+    if (canvas.height !== bufH) canvas.height = bufH;
 
     const ctx = canvas.getContext('2d');
-    const { width, height } = canvas;
-
-    ctx.clearRect(0, 0, width, height);
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
 
     const maxVal = Math.max(
       ...this.damageHistory.red,
@@ -80,8 +112,8 @@ class StatsPanel {
     ctx.lineWidth = 2;
     ctx.beginPath();
     for (let i = 0; i < this.damageHistory.red.length; i++) {
-      const x = (i / (this.maxHistory - 1)) * width;
-      const y = height - (this.damageHistory.red[i] / maxVal) * height;
+      const x = (i / (this.maxHistory - 1)) * cssW;
+      const y = cssH - (this.damageHistory.red[i] / maxVal) * (cssH - 4) - 2;
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
@@ -91,8 +123,8 @@ class StatsPanel {
     ctx.strokeStyle = '#4444ff';
     ctx.beginPath();
     for (let i = 0; i < this.damageHistory.blue.length; i++) {
-      const x = (i / (this.maxHistory - 1)) * width;
-      const y = height - (this.damageHistory.blue[i] / maxVal) * height;
+      const x = (i / (this.maxHistory - 1)) * cssW;
+      const y = cssH - (this.damageHistory.blue[i] / maxVal) * (cssH - 4) - 2;
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }

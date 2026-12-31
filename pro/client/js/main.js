@@ -33,6 +33,9 @@ class SimCombatApp {
     this.state = null;
     this.terrain = null;
     this.replay = null;
+    this.replayList = [];
+    this.selectedReplayName = null;
+    this.replayManagerOpen = false;
     this.selectedEntity = null;
 
     // 核心接缝：单一状态源 / 命令客户端 / 回放控制器 / 新手引导
@@ -42,6 +45,9 @@ class SimCombatApp {
     this.guide = null;
     this.situationPanel = null;
     this.dockableModules = null;
+    this.terrainLegend = null;
+    this.viewMode = 'map2d';
+    this._pending3dFit = false;
     this.phase = 'editing';
 
     // 视图组件
@@ -102,7 +108,8 @@ class SimCombatApp {
     // 设置实体点击回调
     this.map2d.onEntityClick = (entity) => this.onEntityClick(entity);
     this.view3d.onEntityClick = (id) => {
-      const entity = this.state?.entities.find(e => e.id === id);
+      // 回放中从当前回放帧取实体，实时推演从权威状态取实体
+      const entity = this.viewEntities().find(e => e.id === id);
       if (entity) this.onEntityClick(entity);
     };
     this.view3d.onGroundClick = (pos) => this.handleWorldClick(pos);
@@ -125,6 +132,7 @@ class SimCombatApp {
       this.commandClient?.close?.();
       this.situationPanel?.dispose?.();
       this.dockableModules?.dispose?.();
+      this.terrainLegend?.dispose?.();
     });
   }
 
@@ -195,10 +203,24 @@ class SimCombatApp {
    * 将工具栏的地形样式/等高线选项同步到 3D 视图
    */
   _applyTerrainStyleTo3D() {
-    if (!this.view3d?.setTerrainStyle) return;
-    const mode = document.getElementById('terrainStyle')?.value || 'type';
-    const contours = !!document.getElementById('showContours')?.checked;
-    this.view3d.setTerrainStyle({ mode, contours, interval: 50 });
+    if (this.view3d?.setTerrainStyle) {
+      const mode = document.getElementById('terrainStyle')?.value || 'type';
+      const contours = !!document.getElementById('showContours')?.checked;
+      this.view3d.setTerrainStyle({ mode, contours, interval: 50 });
+    }
+    this._syncTerrainLegend?.();
+  }
+
+  /**
+   * 同步画布地形图例：可见性跟随“地形”开关，内容跟随当前地形、视图与 3D 着色模式
+   */
+  _syncTerrainLegend() {
+    if (!this.terrainLegend) return;
+    const mode = this.viewMode || document.getElementById('viewMode')?.value || 'map2d';
+    const styleMode = document.getElementById('terrainStyle')?.value || 'type';
+    this.terrainLegend.setView({ viewMode: mode, styleMode });
+    const showTerrain = !!document.getElementById('showTerrain')?.checked;
+    this.terrainLegend.setVisible(!!this.terrain && showTerrain);
   }
 
   handleMessage(data) {
@@ -208,7 +230,9 @@ class SimCombatApp {
           this.terrain = data.terrain;
           this.map2d?.loadTerrain(this.terrain);
           this.view3d?.loadTerrain?.(this.terrain);
+          this.terrainLegend?.setTerrain(this.terrain);
           this._applyTerrainStyleTo3D?.();
+          this._syncTerrainLegend?.();
           this.store.set({ hasTerrain: !!this.terrain });
         }
         const phase = data.phase || (data.state?.isRunning ? 'running'
@@ -280,9 +304,11 @@ class SimCombatApp {
           this.map2d.loadTerrain(this.terrain);
           if (showTerrain) this.map2d.showTerrainOverlay(true);
         }
+        this.terrainLegend?.setTerrain(this.terrain);
         this.view3d?.loadTerrain?.(this.terrain);
         this._applyTerrainStyleTo3D?.();
         if (this.view3d && showTerrain) this.view3d.setTerrainVisible?.(true);
+        this._syncTerrainLegend?.();
         this.store.set({
           hasTerrain: !!this.terrain,
           terrainVersion: data.terrainVersion ?? this.store.get('terrainVersion'),
@@ -297,17 +323,29 @@ class SimCombatApp {
         this.startReplay(data.name);
         break;
       case 'replayList':
-        this.updateReplayList(data.replays);
+        this.replayList = Array.isArray(data.replays) ? data.replays : [];
+        this.updateReplayList(this.replayList);
+        break;
+      case 'replayInfo':
+        this.renderReplayManagerDetail(data.info);
         break;
       case 'replaySaved':
         this.addLog(`回放已保存: ${data.name} (${data.frameCount}帧)`, 'success');
         if (!data._silent) Toast.success(`回放已保存：${data.name}`);
         this.refreshReplayList();
         break;
-      case 'replayDeleted':
+      case 'replayDeleted': {
         this.addLog(`回放已删除: ${data.name}`, 'info');
-        this.refreshReplayList();
+        if (this.selectedReplayName === data.name) {
+          this.selectedReplayName = null;
+          this.renderReplayManagerDetail(null);
+        }
+        this.replayList = this.replayList.filter(r => r.name !== data.name);
+        this.updateReplayList(this.replayList);
+        if (this.replayManagerOpen) this.refreshReplayList();
+        Toast.info?.(`已删除回放：${data.name}`);
         break;
+      }
       case 'error':
         this.addLog(`错误: ${data.message}`, 'error');
         Toast.error(data.message || '操作失败');
@@ -515,6 +553,13 @@ class SimCombatApp {
 
     // 更新视图
     this.sceneRegistry.sync(state.entities, { showLabels, showRange });
+    if (this._pending3dFit && state.entities?.length) {
+      this._pending3dFit = false;
+      if (this.viewMode === '3d' || this.viewMode === 'split') {
+        const list = state.entities.slice();
+        requestAnimationFrame(() => this.view3d?.fitToEntities?.(list));
+      }
+    }
 
     // 更新空战对决可视化（航迹 / 导弹 / 3D 姿态）
     this.map2d?.updateDuelVisuals?.(state.missiles || [], state.trails || [], state.entities);
@@ -570,6 +615,8 @@ class SimCombatApp {
       event => Number(event.id || 0) > this._lastCombatEventId
     );
     if (freshEvents.length > 0) {
+      // 3D 打击效果：弹药轨迹 / 命中爆炸 / 击杀效果（按批次处理避免同目标重复爆炸）
+      this.view3d?.handleCombatEvents?.(freshEvents, state.entities);
       for (const event of freshEvents) {
         this._lastCombatEventId = Math.max(this._lastCombatEventId, Number(event.id || 0));
         this.addCombatLog(event);
@@ -711,6 +758,7 @@ class SimCombatApp {
     const map2d = document.getElementById('map2d');
     const view3d = document.getElementById('view3d');
     if (!map2d || !view3d) return;
+    this.viewMode = mode === '3d' ? '3d' : (mode === 'split' ? 'split' : 'map2d');
 
     if (mode === 'map2d') {
       map2d.style.display = 'block';
@@ -735,8 +783,15 @@ class SimCombatApp {
       this.view3d?.resize?.();
       if (this.state?.isRunning && (mode === 'split' || mode === '3d')) {
         this.fitSimulationView();
+      } else if ((mode === 'split' || mode === '3d') && this.state?.entities?.length) {
+        this.view3d?.fitToEntities?.(this.state.entities);
+      }
+      if (mode === 'map2d' || mode === 'split') {
+        // 切回 2D/分屏：容器重新可见后刷新已打开弹窗的宽度与位置
+        this.map2d?.refreshPopupLayout?.();
       }
     });
+    this._syncTerrainLegend?.();
   }
 
   /**
@@ -762,6 +817,8 @@ class SimCombatApp {
    * 推演结束的统一对话框：结果 + 伤亡对比 + 回放保存（原来会同时弹出两个框）
    */
   showEndGameDialog(stats) {
+    // 先移除可能残留的旧弹窗，避免重复 id 导致事件绑定到旧 DOM
+    this.closeEndGameDialog();
     const winner = stats.winner;
     const endReason = stats.endReason || '推演完成';
     const sideClass = winner === 'red' ? 'side-red' : winner === 'blue' ? 'side-blue' : 'side-draw';
@@ -794,34 +851,79 @@ class SimCombatApp {
       </div>
     `;
 
-    const div = document.createElement('div');
-    div.innerHTML = resultHtml;
-    document.body.appendChild(div);
+    const wrapper = document.createElement('div');
+    wrapper.innerHTML = resultHtml;
+    const modal = wrapper.firstElementChild;
+    if (!modal) return;
+    document.body.appendChild(modal);
+    const close = () => this.closeEndGameDialog();
 
-    const close = () => document.getElementById('endGameModal')?.remove();
-
-    // 点击遮罩等同于「留在战场」
-    document.getElementById('endGameModal')?.addEventListener('click', (e) => {
-      if (e.target.id === 'endGameModal') close();
+    // 点击遮罩等同于「留在战场」（仅关闭弹窗）
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) close();
     });
 
-    // 查看回放：读取自动归档的回放
-    document.getElementById('btnSaveEndReplay')?.addEventListener('click', () => {
+    // 查看回放：读取自动归档的回放（结束阶段允许 loadReplay）
+    modal.querySelector('#btnSaveEndReplay')?.addEventListener('click', () => {
       close();
-      this.loadReplayByName(this._lastAutoReplayName);
+      this.viewEndReplay();
     });
 
-    // 只关闭弹窗，保留最终态势供查看
-    document.getElementById('btnKeepBattlefield')?.addEventListener('click', () => {
+    // 留在战场：只关闭弹窗并恢复/保留最终态势，不清理任何实体
+    modal.querySelector('#btnKeepBattlefield')?.addEventListener('click', () => {
       close();
-      this.addLog('已保留最终态势，可在地图上查看战果', 'info');
+      this.keepBattlefieldAfterGame();
     });
 
-    // 清理场景
-    document.getElementById('btnSkipEndReplay')?.addEventListener('click', () => {
+    // 清理场景：清空服务端与客户端实体、面板，切回仅查看模式
+    modal.querySelector('#btnSkipEndReplay')?.addEventListener('click', () => {
       close();
       this.cleanupAfterGame();
     });
+  }
+
+  /** 关闭结束弹窗（若存在） */
+  closeEndGameDialog() {
+    document.getElementById('endGameModal')?.remove();
+  }
+
+  /**
+   * 结束弹窗「留在战场」：只关闭弹窗，保留最终态势。
+   * 不发送任何清空/清理命令；先按当前状态重绘一次，再请求服务端全量状态兜底，
+   * 防止此前清理指令、丢包或视图切换造成场景元素缺失。
+   */
+  keepBattlefieldAfterGame() {
+    if (this.replayActive) return;
+    const state = this.state;
+    const showLabels = document.getElementById('showLabels')?.checked ?? false;
+    const showRange = document.getElementById('showRange')?.checked ?? false;
+    if (Array.isArray(state?.entities) && state.entities.length > 0) {
+      this.sceneRegistry.sync(state.entities, { showLabels, showRange });
+      this.map2d?.refreshPopupLayout?.();
+    }
+    this.send({ cmd: 'getState' });
+    this.addLog('已保留最终态势，可在地图上查看战果', 'info');
+  }
+
+  /**
+   * 结束弹窗「查看回放」：加载自动归档的回放；若名称缺失则回退到最近保存的回放。
+   */
+  viewEndReplay() {
+    let name = this._lastAutoReplayName;
+    if (!name) {
+      const select = document.getElementById('savedReplays');
+      if (select && select.options.length > 1) {
+        name = select.options[select.options.length - 1].value;
+      }
+    }
+    if (name) {
+      this.loadReplayByName(name);
+    } else {
+      this.refreshReplayList();
+      if (typeof Toast !== 'undefined') {
+        Toast.warning?.('暂无可查看的回放，请稍后重试或在底部回放条选择回放');
+      }
+    }
   }
 
   /** 按名称加载并播放回放 */
@@ -835,6 +937,7 @@ class SimCombatApp {
       return;
     }
     this.send({ cmd: 'loadReplay', name });
+    this.closeReplayManager();
     this.addLog(`正在加载并播放回放: ${name}`, 'info');
   }
 
@@ -870,6 +973,12 @@ class SimCombatApp {
 
     // 清除地图上的范围圆圈等特效
     this.map2d.clear();
+
+    // 清理后同步重置单位面板/统计数据，避免残留上一局信息
+    this.selectedEntity = null;
+    this.resetUnitStatusPanel();
+    if (this.statsPanel) this.statsPanel.reset();
+    this._lastAutoReplayName = null;
 
     // 结束空战对决状态（保留出生点标记，便于再次开打）
     if (this.airDuel) {
@@ -999,6 +1108,8 @@ class SimCombatApp {
       orderIssued: false,
       entities: []
     });
+    // 模板部署完成后若处于 3D/分屏，自动把相机适配到新出现的单位
+    this._pending3dFit = tpl !== 'blank';
 
     const modeHint = document.getElementById('modeHint');
     if (PRESET_TEMPLATE_IDS.has(tpl)) {
@@ -1202,10 +1313,40 @@ class SimCombatApp {
       });
     }
 
+    // 画布地形图例：随当前地形与视图/3D 着色模式自动更新
+    if (window.TerrainLegend) {
+      this.terrainLegend = new TerrainLegend();
+      this.viewMode = document.getElementById('viewMode')?.value || 'map2d';
+      this._syncTerrainLegend();
+    }
+
     // 视图切换
     document.getElementById('viewMode')?.addEventListener('change', (e) => {
       this.switchViewMode(e.target.value);
     });
+
+    // 3D 快捷视角：聚焦选中 / 战场总览 / 放大 / 缩小
+    const ensure3DView = () => {
+      if (this.viewMode === '3d' || this.viewMode === 'split') return;
+      const sel = document.getElementById('viewMode');
+      if (sel) sel.value = '3d';
+      this.switchViewMode('3d');
+    };
+    document.getElementById('btn3dFocusSelected')?.addEventListener('click', () => {
+      const entity = this.selectedEntity;
+      if (!entity) {
+        Toast.info?.('请先选择一个单位，或直接双击 3D 中的单位聚焦');
+        return;
+      }
+      ensure3DView();
+      requestAnimationFrame(() => this.view3d?.focusEntity?.(entity));
+    });
+    document.getElementById('btn3dFitAll')?.addEventListener('click', () => {
+      ensure3DView();
+      requestAnimationFrame(() => this.view3d?.fitToEntities?.(this.state?.entities || []));
+    });
+    document.getElementById('btn3dZoomIn')?.addEventListener('click', () => this.view3d?.zoomCamera?.(0.72));
+    document.getElementById('btn3dZoomOut')?.addEventListener('click', () => this.view3d?.zoomCamera?.(1.38));
 
     // 想定编辑器事件
     this.initScenarioEditor();
@@ -1225,10 +1366,6 @@ class SimCombatApp {
 
     // 回放管理
     this.initReplayManager();
-
-    // 查看红方/蓝方位置
-    document.getElementById('btnViewRed')?.addEventListener('click', () => this.focusOnSide('red'));
-    document.getElementById('btnViewBlue')?.addEventListener('click', () => this.focusOnSide('blue'));
 
     // 单位实时状态：红蓝方切换 / 单位下拉 / 上一个下一个 / 定位
     this.initUnitStatusControls();
@@ -1255,6 +1392,7 @@ class SimCombatApp {
       this.map2d.showTerrainOverlay(e.target.checked);
       this.view3d?.setTerrainVisible?.(e.target.checked);
       this.store.set({ terrainApplied: e.target.checked });
+      this._syncTerrainLegend?.();
     });
     document.getElementById('terrainStyle')?.addEventListener('change', () => {
       this._applyTerrainStyleTo3D();
@@ -1488,7 +1626,9 @@ class SimCombatApp {
   fitSimulationView() {
     if (this.followSide) return;
     this.map2d?.fitExerciseArea?.();
-    this.view3d?.fitAreaBounds?.();
+    const entities = this.state?.entities || [];
+    if (entities.length > 0) this.view3d?.fitToEntities?.(entities);
+    else this.view3d?.fitAreaBounds?.();
   }
 
   /**
@@ -1509,7 +1649,7 @@ class SimCombatApp {
 
     // 3D 也缩放到回放初始实体范围，避免相机停留在旧视角的角落
     const ext = this.sideExtent(valid);
-    const dist = Math.max(1600, Math.min(9000, ext.spread * 2.2 + 1500));
+    const dist = Math.max(700, Math.min(6200, ext.spread * 1.9 + 550));
     this.view3d?.focusOnPosition?.(ext.cx, ext.cy, ext.cz, dist);
   }
 
@@ -1735,8 +1875,9 @@ class SimCombatApp {
     // 各面板数据与实时推演保持同一口径
     this.syncPanelsForReplay(frame, entities);
 
-    // 播放战斗事件（攻击动画）
+    // 播放战斗事件（攻击动画 + 3D 打击效果）
     if (frame.combatEvents && frame.combatEvents.length > 0) {
+      const validReplayEvents = [];
       for (const event of frame.combatEvents) {
         // 检查攻击者和目标是否都存在（避免显示错误效果）
         const attackerId = event.attacker || event.killer;
@@ -1749,10 +1890,14 @@ class SimCombatApp {
         // 击杀事件时目标 hp 已为 0，需要放行，否则回放看不到最后一击
         const isKill = event.type === 'kill';
         if (attacker && target && (target.hp > 0 || isKill)) {
+          validReplayEvents.push(event);
           if (this.attackAnimations) {
             this.attackAnimations.playReplayCombatEvent(event, entities);
           }
         }
+      }
+      if (validReplayEvents.length > 0) {
+        this.view3d?.handleCombatEvents?.(validReplayEvents, entities);
       }
     }
   }
@@ -2304,6 +2449,20 @@ class SimCombatApp {
       this.updateReplayInfo(e.target.value);
     });
 
+    // 回放文件管理弹窗
+    document.getElementById('btnManageReplays')?.addEventListener('click', () => this.openReplayManager());
+    document.getElementById('replayManagerClose')?.addEventListener('click', () => this.closeReplayManager());
+    document.getElementById('replayManagerRefresh')?.addEventListener('click', () => {
+      this.refreshReplayList();
+      if (this.selectedReplayName) this.send({ cmd: 'replayInfo', name: this.selectedReplayName });
+    });
+    document.getElementById('replayManagerModal')?.addEventListener('click', (e) => {
+      if (e.target.id === 'replayManagerModal') this.closeReplayManager();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.replayManagerOpen) this.closeReplayManager();
+    });
+
     // 页面加载时刷新回放列表
     this.refreshReplayList();
 
@@ -2328,49 +2487,198 @@ class SimCombatApp {
 
   updateReplayList(replays) {
     const select = document.getElementById('savedReplays');
-    if (!select) return;
+    if (select) {
+      // 保存当前选择
+      const currentSelection = select.value;
 
-    // 保存当前选择
-    const currentSelection = select.value;
+      // 清空现有选项（保留第一个"-- 选择 --"）
+      while (select.options.length > 1) {
+        select.remove(1);
+      }
 
-    // 清空现有选项（保留第一个"-- 选择 --"）
-    while (select.options.length > 1) {
-      select.remove(1);
+      // 添加回放选项
+      replays.forEach(replay => {
+        const option = document.createElement('option');
+        option.value = replay.name;
+        // 缩短显示文本
+        const shortName = replay.name.length > 15 ? replay.name.substring(0, 15) + '...' : replay.name;
+        const winnerText = replay.winner ?
+          (replay.winner === 'red' ? '🔴' : replay.winner === 'blue' ? '🔵' : '⚪') : '';
+        option.textContent = `${shortName} ${winnerText}`;
+        option.title = replay.savedAt ? `${replay.name}\n保存于 ${new Date(replay.savedAt).toLocaleString()}` : replay.name;
+        select.appendChild(option);
+      });
+
+      // 恢复之前的选择（已删除则重置）
+      if (currentSelection && replays.some(r => r.name === currentSelection)) {
+        select.value = currentSelection;
+      } else {
+        select.value = '';
+        this.updateReplayInfo('');
+      }
     }
 
-    // 添加回放选项
-    replays.forEach(replay => {
-      const option = document.createElement('option');
-      option.value = replay.name;
-      // 缩短显示文本
-      const shortName = replay.name.length > 15 ? replay.name.substring(0, 15) + '...' : replay.name;
-      const winnerText = replay.winner ?
-        (replay.winner === 'red' ? '🔴' : replay.winner === 'blue' ? '🔵' : '⚪') : '';
-      option.textContent = `${shortName} ${winnerText}`;
-      option.title = replay.savedAt ? `${replay.name}\n保存于 ${new Date(replay.savedAt).toLocaleString()}` : replay.name;
-      select.appendChild(option);
-    });
-
-    // 恢复之前的选择
-    if (currentSelection) {
-      select.value = currentSelection;
-    }
-
+    if (this.replayManagerOpen) this.renderReplayManager();
     console.log(`刷新回放列表: ${replays.length} 个回放`);
   }
 
   updateReplayInfo(name) {
     const infoDiv = document.getElementById('replayInfo');
     if (!infoDiv) return;
-
     if (!name) {
       infoDiv.style.display = 'none';
       return;
     }
-
-    // 这里可以显示更详细的回放信息
     infoDiv.style.display = 'block';
     infoDiv.textContent = `已选择: ${name}`;
+  }
+
+  // ========== 回放文件管理（查看详情 / 播放 / 删除） ==========
+
+  openReplayManager() {
+    const modal = document.getElementById('replayManagerModal');
+    if (!modal) return;
+    modal.hidden = false;
+    this.replayManagerOpen = true;
+    this.renderReplayManager();
+    this.refreshReplayList();
+    if (this.selectedReplayName) this.send({ cmd: 'replayInfo', name: this.selectedReplayName });
+  }
+
+  closeReplayManager() {
+    const modal = document.getElementById('replayManagerModal');
+    if (modal) modal.hidden = true;
+    this.replayManagerOpen = false;
+  }
+
+  _escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, ch => (
+      { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
+    ));
+  }
+
+  _formatReplayBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n >= 1024 * 1024) return `${(n / 1048576).toFixed(1)} MB`;
+    if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+    return `${n} B`;
+  }
+
+  _formatReplayDuration(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  }
+
+  _replayWinnerText(winner) {
+    if (winner === 'red') return '红军胜利';
+    if (winner === 'blue') return '蓝军胜利';
+    if (winner === 'draw') return '平局';
+    return '未结束 / 未记录';
+  }
+
+  renderReplayManager() {
+    const listEl = document.getElementById('replayManagerList');
+    const countEl = document.getElementById('replayManagerCount');
+    if (!listEl) return;
+    const replays = [...(this.replayList || [])].sort((a, b) =>
+      new Date(b.savedAt || 0).getTime() - new Date(a.savedAt || 0).getTime()
+    );
+    if (countEl) countEl.textContent = `共 ${replays.length} 条回放`;
+    if (replays.length === 0) {
+      listEl.innerHTML = '<div class="replay-list-empty">暂无已保存的回放文件</div>';
+      return;
+    }
+    listEl.innerHTML = '';
+    for (const replay of replays) {
+      const row = document.createElement('div');
+      row.className = 'replay-row' + (replay.name === this.selectedReplayName ? ' is-selected' : '');
+      row.dataset.replayName = replay.name;
+      const metaParts = [];
+      if (replay.savedAt) metaParts.push(new Date(replay.savedAt).toLocaleString());
+      if (replay.sizeBytes) metaParts.push(this._formatReplayBytes(replay.sizeBytes));
+      const meta = metaParts.join(' · ') || '无元信息';
+      row.innerHTML = `
+        <div class="replay-row-main" title="点击查看回放详情">
+          <div class="replay-row-name">${this._escapeHtml(replay.name)}</div>
+          <div class="replay-row-meta">${this._escapeHtml(meta)}</div>
+        </div>
+        <div class="replay-row-actions">
+          <button type="button" data-action="info">详情</button>
+          <button type="button" data-action="load">▶ 播放</button>
+          <button type="button" data-action="delete">🗑 删除</button>
+        </div>`;
+      row.querySelector('.replay-row-main')?.addEventListener('click', () => this.viewReplayInfo(replay.name));
+      row.querySelector('[data-action="info"]')?.addEventListener('click', () => this.viewReplayInfo(replay.name));
+      row.querySelector('[data-action="load"]')?.addEventListener('click', () => this.loadReplayByName(replay.name));
+      const delBtn = row.querySelector('[data-action="delete"]');
+      delBtn?.addEventListener('click', () => this._handleReplayDeleteClick(replay.name, delBtn));
+      listEl.appendChild(row);
+    }
+  }
+
+  viewReplayInfo(name) {
+    this.selectedReplayName = name;
+    this.renderReplayManager();
+    const detail = document.getElementById('replayManagerDetail');
+    if (detail) detail.innerHTML = '<div class="replay-detail-empty">正在读取回放详情…</div>';
+    this.send({ cmd: 'replayInfo', name });
+  }
+
+  _handleReplayDeleteClick(name, btn) {
+    if (btn.dataset.armed === '1') {
+      btn.dataset.armed = '';
+      btn.classList.remove('btn-danger-armed');
+      btn.textContent = '🗑 删除';
+      this.send({ cmd: 'deleteReplay', name });
+      return;
+    }
+    btn.dataset.armed = '1';
+    btn.classList.add('btn-danger-armed');
+    btn.textContent = '确认删除?';
+    clearTimeout(btn._disarmTimer);
+    btn._disarmTimer = setTimeout(() => {
+      if (!btn.isConnected) return;
+      btn.dataset.armed = '';
+      btn.classList.remove('btn-danger-armed');
+      btn.textContent = '🗑 删除';
+    }, 3500);
+  }
+
+  renderReplayManagerDetail(info) {
+    const detail = document.getElementById('replayManagerDetail');
+    if (!detail) return;
+    if (!info) {
+      detail.innerHTML = '<div class="replay-detail-empty">选择左侧回放查看详情</div>';
+      return;
+    }
+    const savedAt = info.savedAt ? new Date(info.savedAt).toLocaleString() : '未知';
+    const stats = info.stats || {};
+    const entities = (info.entities || []).map(e =>
+      `<span class="replay-entity-chip ${e.side === 'red' ? 'red' : 'blue'}">${this._escapeHtml(e.name || e.id)}</span>`
+    ).join('');
+    detail.innerHTML = `
+      <h4>${this._escapeHtml(info.name)}</h4>
+      <div class="replay-detail-grid">
+        <span class="k">保存时间</span><span class="v">${this._escapeHtml(savedAt)}</span>
+        <span class="k">文件大小</span><span class="v">${this._escapeHtml(this._formatReplayBytes(info.sizeBytes || 0))}</span>
+        <span class="k">回放帧数</span><span class="v">${info.frameCount ?? 0} 帧</span>
+        <span class="k">推演时长</span><span class="v">${this._formatReplayDuration(info.duration || 0)}</span>
+        <span class="k">胜负结果</span><span class="v">${this._escapeHtml(this._replayWinnerText(info.winner))}</span>
+        <span class="k">结束原因</span><span class="v">${this._escapeHtml(info.endReason || (info.winner ? '推演结束' : '未记录'))}</span>
+        <span class="k">红方伤亡</span><span class="v">${stats.redCasualties ?? 0}</span>
+        <span class="k">蓝方伤亡</span><span class="v">${stats.blueCasualties ?? 0}</span>
+        <span class="k">红方伤害</span><span class="v">${stats.redDamage ?? 0}</span>
+        <span class="k">蓝方伤害</span><span class="v">${stats.blueDamage ?? 0}</span>
+        <span class="k">参演单位</span><span class="v">${info.entityCount ?? 0} 个</span>
+      </div>
+      ${entities ? `<div style="color:var(--text-muted);font-size:10px;margin-bottom:4px;">初始兵力</div><div class="replay-detail-entities">${entities}</div>` : ''}
+      <div class="replay-detail-actions">
+        <button type="button" class="btn btn-primary btn-small" id="replayDetailPlay">▶ 播放此回放</button>
+        <button type="button" class="btn btn-secondary btn-small" id="replayDetailDelete">🗑 删除</button>
+      </div>`;
+    detail.querySelector('#replayDetailPlay')?.addEventListener('click', () => this.loadReplayByName(info.name));
+    const delBtn = detail.querySelector('#replayDetailDelete');
+    delBtn?.addEventListener('click', () => this._handleReplayDeleteClick(info.name, delBtn));
   }
 
   // ========== 想定编辑器功能 ==========
@@ -2836,8 +3144,9 @@ class SimCombatApp {
   }
 
   initUnitStatusControls() {
-    document.getElementById('btnStatusRed')?.addEventListener('click', () => this.setStatusSide('red'));
-    document.getElementById('btnStatusBlue')?.addEventListener('click', () => this.setStatusSide('blue'));
+    // 红/蓝方按钮合并原「视角跳转」：切换阵营单位 + 定位跟随（再次点击取消跟随）
+    document.getElementById('btnStatusRed')?.addEventListener('click', () => this.onStatusSideClick('red'));
+    document.getElementById('btnStatusBlue')?.addEventListener('click', () => this.onStatusSideClick('blue'));
     document.getElementById('unitSelect')?.addEventListener('change', (e) => {
       this.selectUnitById(e.target.value);
     });
@@ -2847,13 +3156,33 @@ class SimCombatApp {
       if (this.selectedEntity) this.focusOnEntity(this.selectedEntity);
       else this.addLog('请先在上方选择一个单位', 'warning');
     });
-    this.updateStatusSideButtons();
+    this.syncViewButtons();
     this.applyUnitSelectTheme();
   }
 
+  /** 单位实时状态面板红/蓝方按钮：切换阵营并定位跟随；再次点击同一阵营取消跟随 */
+  onStatusSideClick(side) {
+    const sameFollow = this.followSide === side;
+    this.setStatusSide(side);
+    if (sameFollow) {
+      this.clearFollowSide();
+      this.addLog(`已取消对${side === 'red' ? '红方' : '蓝方'}的视角跟随`, 'info');
+      return;
+    }
+    this.focusOnSide(side);
+  }
+
   updateStatusSideButtons() {
-    document.getElementById('btnStatusRed')?.classList.toggle('active', this.statusSide === 'red');
-    document.getElementById('btnStatusBlue')?.classList.toggle('active', this.statusSide === 'blue');
+    for (const side of ['red', 'blue']) {
+      const btn = document.getElementById(side === 'red' ? 'btnStatusRed' : 'btnStatusBlue');
+      if (!btn) continue;
+      const following = this.followSide === side;
+      btn.classList.toggle('active', this.statusSide === side);
+      btn.classList.toggle('following', following);
+      btn.title = following
+        ? `取消跟随${side === 'red' ? '红' : '蓝'}方`
+        : `切换到${side === 'red' ? '红' : '蓝'}方单位并定位跟随`;
+    }
   }
 
   /** 下拉框按阵营着色，与空战面板的机型下拉保持同一视觉 */
@@ -3004,16 +3333,15 @@ class SimCombatApp {
 
   syncViewButtons() {
     const labels = {
-      btnViewRed: { normal: '🔴 红方位置', follow: '⏹ 取消跟随红方' },
-      btnViewBlue: { normal: '🔵 蓝方位置', follow: '⏹ 取消跟随蓝方' }
+      btnStatusRed: { normal: '🔴 红方单位', follow: '⏹ 取消跟随红方' },
+      btnStatusBlue: { normal: '🔵 蓝方单位', follow: '⏹ 取消跟随蓝方' }
     };
-    for (const [id, side] of [['btnViewRed', 'red'], ['btnViewBlue', 'blue']]) {
+    for (const [id, side] of [['btnStatusRed', 'red'], ['btnStatusBlue', 'blue']]) {
       const btn = document.getElementById(id);
       if (!btn) continue;
-      const active = this.followSide === side;
-      btn.classList.toggle('active', active);
-      btn.textContent = active ? labels[id].follow : labels[id].normal;
+      btn.textContent = this.followSide === side ? labels[id].follow : labels[id].normal;
     }
+    this.updateStatusSideButtons();
   }
 
   /** 2D/3D 视角跳转到给定的仿真坐标范围 */
@@ -3037,7 +3365,9 @@ class SimCombatApp {
       }
     }
 
-    const dist = Math.max(1600, Math.min(9000, ext.spread * 2.2 + 1500));
+    const dist = unitCount === 1
+      ? 260
+      : Math.max(600, Math.min(6200, ext.spread * 1.9 + 550));
     this.view3d?.focusOnPosition(ext.cx, ext.cy, ext.cz, dist);
   }
 
@@ -3048,7 +3378,8 @@ class SimCombatApp {
       const geo = this.map2d.simToGeo(entity.x, entity.y);
       map.flyTo([geo.lat, geo.lng], Math.min(16, Math.max(map.getZoom() + 1, 14)), { duration: 0.5 });
     }
-    this.view3d?.focusOnPosition(entity.x, entity.y, entity.z || 0, 1800);
+    if (this.view3d?.focusEntity) this.view3d.focusEntity(entity);
+    else this.view3d?.focusOnPosition(entity.x, entity.y, entity.z || 0, 260);
     this.addLog(`视角已定位到 ${entity.name || entity.id}`, 'info');
   }
 

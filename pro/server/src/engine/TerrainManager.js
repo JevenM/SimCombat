@@ -3,6 +3,9 @@
  * 参考：OneSAF地形架构 + Cesium地形量化思路
  * 功能：高程管理、地形类型、通行性计算、视野分析
  */
+const OpenTerrainData = require('../data/terrain/OpenTerrainData');
+const ProceduralTerrainGenerator = require('./ProceduralTerrainGenerator');
+
 class TerrainManager {
   constructor(width = 10000, height = 10000, resolution = 100) {
     this.width = width;      // 地图宽度（米）
@@ -42,109 +45,48 @@ class TerrainManager {
     this.generateDefaultTerrain();
   }
 
-  // 生成默认地形（程序化生成）
+  // 生成默认地形（程序化生成：mixed 综合地貌）
   generateDefaultTerrain() {
-    // 使用 Simplex Noise 简化版生成自然地形
-    for (let y = 0; y < this.rows; y++) {
-      for (let x = 0; x < this.cols; x++) {
-        const idx = y * this.cols + x;
+    this.generateProceduralTerrain('mixed');
+  }
 
-        // 生成高程（多层噪声叠加）
-        const nx = x / this.cols;
-        const ny = y / this.rows;
-        let elev = this.noise(nx * 3, ny * 3) * 100 +
-                   this.noise(nx * 8, ny * 8) * 30 +
-                   this.noise(nx * 20, ny * 20) * 5;
-
-        // 边界降低（形成海岸效果）
-        const borderDist = Math.min(
-          x, y,
-          this.cols - x, this.rows - y
-        ) / Math.min(this.cols, this.rows) * 4;
-        elev = elev * Math.min(1, borderDist);
-
-        this.elevation[idx] = Math.max(0, elev);
-
-        // 根据高程和噪声确定地形类型
-        const forestNoise = this.noise(nx * 5 + 100, ny * 5 + 100);
-        const urbanNoise = this.noise(nx * 10 + 200, ny * 10);
-
-        if (elev < 2) {
-          this.terrainType[idx] = this.TERRAIN_TYPES.WATER;
-        } else if (elev > 80) {
-          this.terrainType[idx] = this.TERRAIN_TYPES.MOUNTAIN;
-        } else if (forestNoise > 0.3 && elev < 50) {
-          this.terrainType[idx] = this.TERRAIN_TYPES.FOREST;
-        } else if (urbanNoise > 0.7) {
-          this.terrainType[idx] = this.TERRAIN_TYPES.URBAN;
-        } else {
-          this.terrainType[idx] = this.TERRAIN_TYPES.PLAIN;
-        }
-
-        // 计算隐蔽和通行系数
-        this.updateCellParams(idx);
-      }
+  /** 用统一的程序化生成器（山脉/河谷/湖泊/林地/城镇/沙丘/绿洲等）填充当前栅格 */
+  generateProceduralTerrain(preset = 'mixed') {
+    const result = ProceduralTerrainGenerator.generate(
+      preset, this.cols, this.rows, this.width, this.height
+    );
+    this.elevation.set(result.elevation);
+    this.terrainType.set(result.terrainType);
+    this.presetMeta = result.meta || null;
+    for (let i = 0; i < this.cols * this.rows; i++) {
+      this.updateCellParams(i);
     }
   }
 
   /**
-   * 生成预置地形：mixed / plain / mountain / urban / desert
+   * 生成预置地形：mixed / plain / mountain / urban / desert / real
+   * reality 为离线内置的开放 DEM 真实地形（北京西山及周边，开放数据来源见 data/terrain/ATTRIBUTION.md）
+   * 其余预设由 ProceduralTerrainGenerator 生成自然地貌结构（山脉河谷、湖泊湿地、路网、沙丘绿洲等）
    * 地形参数（通行/隐蔽/速度）会随类型同步更新，直接影响地面单位机动与视野
    */
   generatePreset(preset = 'mixed') {
-    if (preset === 'mixed' || !preset) {
+    // 开放 DEM 真实地形：离线数据解码/重采样后直接写入高程与类型
+    if (preset === 'real') {
+      const open = OpenTerrainData.load('real', this.cols, this.rows);
+      if (open) {
+        this.elevation.set(open.elevation);
+        this.terrainType.set(open.terrainType);
+        this.presetMeta = open.meta || null;
+        for (let i = 0; i < this.cols * this.rows; i++) {
+          this.updateCellParams(i);
+        }
+        return;
+      }
       this.generateDefaultTerrain();
       return;
     }
-
-    const T = this.TERRAIN_TYPES;
-    for (let y = 0; y < this.rows; y++) {
-      for (let x = 0; x < this.cols; x++) {
-        const idx = y * this.cols + x;
-        const nx = x / this.cols;
-        const ny = y / this.rows;
-        let elev = 0;
-        let type = T.PLAIN;
-
-        if (preset === 'plain') {
-          elev = this.noise(nx * 4, ny * 4) * 18 + this.noise(nx * 12, ny * 12) * 4;
-          type = this.noise(nx * 7 + 50, ny * 7 + 50) > 0.45 ? T.FOREST : T.PLAIN;
-        } else if (preset === 'mountain') {
-          const ridge = 1 - Math.abs(ny - 0.5) * 2;
-          elev = Math.max(0, ridge * 260 + this.noise(nx * 6, ny * 6) * 90);
-          type = elev > 150 ? T.MOUNTAIN : (elev < 8 ? T.WATER : T.FOREST);
-        } else if (preset === 'urban') {
-          elev = this.noise(nx * 3, ny * 3) * 8;
-          // 密集巷道网：主干道每 16 格、小巷每 8 格，路宽 1~2 格，纵横贯通保证连通
-          // 绿地(FOREST)紧贴小巷一侧，仍与路网相连；建筑(URBAN)为实体障碍不可穿越
-          const mainRoad = (x % 16 < 2) || (y % 16 < 2);
-          const alley = (x % 8 === 4) || (y % 8 === 4);
-          const green = ((x % 8 === 5) || (x % 8 === 3)) && ((y % 8 === 4) || (y % 8 === 3));
-          if (mainRoad || alley) {
-            type = T.PLAIN;
-          } else if (green) {
-            type = T.FOREST;
-          } else {
-            type = T.URBAN; // 建筑物：不可通行
-          }
-        } else if (preset === 'desert') {
-          elev = Math.abs(this.noise(nx * 5, ny * 5)) * 60;
-          type = T.DESERT;
-          const oasis = Math.hypot(nx - 0.72, ny - 0.3);
-          if (oasis < 0.06) {
-            elev = 0;
-            type = T.WATER;
-          }
-        } else {
-          elev = this.noise(nx * 3, ny * 3) * 80;
-          type = T.PLAIN;
-        }
-
-        this.elevation[idx] = Math.max(0, elev);
-        this.terrainType[idx] = type;
-        this.updateCellParams(idx);
-      }
-    }
+    const key = preset && ProceduralTerrainGenerator.PRESET_NAMES[preset] ? preset : 'mixed';
+    this.generateProceduralTerrain(key);
   }
 
   // 快速伪随机噪声（简化版Perlin噪声）

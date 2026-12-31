@@ -183,6 +183,9 @@ class Map2D {
     this.centerLocked = false; // 推演中锁定演习区域中心
     this._recentering = false;
 
+    // 容器尺寸变化（2D/3D 切换、分屏、侧栏展开收起）后重新测量已打开的弹窗
+    this.map.on('resize', () => this.refreshPopupLayout());
+
     // 点击事件
     this.map.on('click', (e) => {
       // 停止事件传播以防止与其他图层冲突
@@ -232,6 +235,7 @@ class Map2D {
    */
   loadTerrain(terrainData) {
     this.terrainData = terrainData;
+    this._terrainSmoothCache = null;
     console.log(`加载地形数据: ${terrainData.cols}x${terrainData.rows} 栅格`);
   }
 
@@ -267,16 +271,18 @@ class Map2D {
       return;
     }
 
-    // 地形类型颜色映射
-    const terrainColors = {
-      0: '#90EE90', // 平原 - 浅绿
-      1: '#228B22', // 森林 - 深绿
-      2: '#808080', // 城市 - 灰色
-      3: '#8B4513', // 山地 - 棕色
-      4: '#4A5568', // 水域 - 中性灰蓝
-      5: '#F4E4C1', // 沙漠 - 沙色
-      6: '#556B2F'  // 沼泽 - 暗绿
-    };
+    // 地形类型颜色映射（与 TerrainStyler / 地形图例保持同一来源）
+    const terrainColors = (typeof TerrainStyler !== 'undefined' && TerrainStyler.MAP2D_PALETTE)
+      ? TerrainStyler.MAP2D_PALETTE
+      : {
+        0: '#90EE90', // 平原 - 浅绿
+        1: '#228B22', // 森林 - 深绿
+        2: '#808080', // 城市 - 灰色
+        3: '#8B4513', // 山地 - 棕色
+        4: '#4A5568', // 水域 - 中性灰蓝
+        5: '#F4E4C1', // 沙漠 - 沙色
+        6: '#556B2F'  // 沼泽 - 暗绿
+      };
 
     // 创建Canvas图层：提高不透明度，配色更直观
     this.terrainOverlay = L.gridLayer({
@@ -294,13 +300,12 @@ class Map2D {
       // 计算瓦片对应的地理范围
       const tileBounds = this.getTileBounds(coords);
 
-      // 根据是否有演习区域选择不同的绘制方式
-      if (this.coordTransform) {
-        // 有演习区域，使用坐标转换
+      // 优先逐像素平滑晕渲（消除 50m 方格块）；不可用时回退矩形栅格绘制
+      const smoothDrawn = this.drawTerrainSmoothTile(
+        ctx, tileSize, coords, terrainType, elevation, cols, rows, width, height, terrainColors
+      );
+      if (!smoothDrawn) {
         this.drawTerrainWithTransform(ctx, tileSize, coords, tileBounds, terrainType, elevation, cols, rows, width, height, terrainColors);
-      } else {
-        // 无演习区域，使用简化绘制（基于经纬度比例）
-        this.drawTerrainSimple(ctx, tileSize, coords, tileBounds, terrainType, elevation, cols, rows, terrainColors);
       }
 
       return tile;
@@ -311,71 +316,457 @@ class Map2D {
   }
 
   /**
-   * 使用坐标转换绘制地形（有演习区域时）
+   * 地形使用的经纬度映射：优先作战区域坐标变换，否则使用与 CoordinateMath 一致的默认范围
+   */
+  _terrainGeoMapping() {
+    const SIM_MAX = (typeof CoordinateMath !== 'undefined' && CoordinateMath.SIM_MAX) || 10000;
+    if (this.coordTransform) {
+      return {
+        latMin: this.coordTransform.latMin,
+        lngMin: this.coordTransform.lngMin,
+        latRange: this.coordTransform.latRange,
+        lngRange: this.coordTransform.lngRange,
+        simMin: this.coordTransform.simMin ?? 0,
+        simMax: this.coordTransform.simMax ?? SIM_MAX
+      };
+    }
+    const origin = this.getDefaultOrigin();
+    const latRange = (typeof CoordinateMath !== 'undefined' && CoordinateMath.DEFAULT_LAT_RANGE) || Map2D.DEFAULT_LAT_RANGE;
+    const lngRange = (typeof CoordinateMath !== 'undefined' && CoordinateMath.DEFAULT_LNG_RANGE) || Map2D.DEFAULT_LNG_RANGE;
+    return {
+      latMin: origin.lat - latRange / 2,
+      lngMin: origin.lng - lngRange / 2,
+      latRange,
+      lngRange,
+      simMin: 0,
+      simMax: SIM_MAX
+    };
+  }
+
+  /**
+   * 程序化地表纹理图案（32×32 可平铺画布）：仅在地形格放大到可辨认时叠加，
+   * 用低成本图案补充森林叶簇、街区网格、山地岩纹、水波、沙丘等细节。
+   */
+  _getTerrainPatternCanvases() {
+    if (this._terrainPatternCanvases) return this._terrainPatternCanvases;
+    if (typeof document === 'undefined') return null;
+    const canvases = {};
+    const make = (draw) => {
+      const c = document.createElement('canvas');
+      c.width = 32;
+      c.height = 32;
+      const g = c.getContext('2d');
+      if (!g) return null;
+      draw(g);
+      return c;
+    };
+    const dot = (g, x, y, r, color) => {
+      g.fillStyle = color;
+      g.beginPath();
+      g.arc(x, y, r, 0, Math.PI * 2);
+      g.fill();
+    };
+    // 0 平原：稀疏草叶短划
+    canvases[0] = make(g => {
+      g.lineCap = 'round';
+      for (let i = 0; i < 7; i++) {
+        const x = 3 + ((i * 11 + 5) % 27);
+        const y = 4 + ((i * 17 + 9) % 25);
+        g.strokeStyle = i % 2 ? 'rgba(255,255,255,0.13)' : 'rgba(0,0,0,0.10)';
+        g.lineWidth = 1;
+        g.beginPath();
+        g.moveTo(x, y);
+        g.lineTo(x + 1.5, y - 3.5);
+        g.stroke();
+      }
+    });
+    // 1 森林：叶簇圆点
+    canvases[1] = make(g => {
+      const pts = [[5, 6, 3.2], [15, 4, 2.4], [24, 8, 3.5], [9, 16, 2.8], [19, 15, 3.6], [28, 19, 2.4], [4, 25, 3.4], [14, 26, 2.6], [23, 27, 3.0]];
+      pts.forEach(([x, y, r], i) => dot(g, x, y, r, i % 3 === 0 ? 'rgba(0,0,0,0.20)' : 'rgba(0,0,0,0.12)'));
+      pts.forEach(([x, y, r]) => dot(g, x - r * 0.35, y - r * 0.35, r * 0.38, 'rgba(255,255,255,0.10)'));
+    });
+    // 2 城镇：街区网格 + 窗点
+    canvases[2] = make(g => {
+      g.strokeStyle = 'rgba(0,0,0,0.18)';
+      g.lineWidth = 1;
+      for (let k = 0; k <= 32; k += 8) {
+        g.beginPath();
+        g.moveTo(k + 0.5, 0);
+        g.lineTo(k + 0.5, 32);
+        g.stroke();
+        g.beginPath();
+        g.moveTo(0, k + 0.5);
+        g.lineTo(32, k + 0.5);
+        g.stroke();
+      }
+      g.fillStyle = 'rgba(255,255,255,0.10)';
+      for (let y = 2; y < 32; y += 8) for (let x = 2; x < 32; x += 8) g.fillRect(x, y, 2, 2);
+    });
+    // 3 山地：斜向岩纹 + 等高线弧
+    canvases[3] = make(g => {
+      g.strokeStyle = 'rgba(0,0,0,0.16)';
+      g.lineWidth = 1;
+      for (let k = -32; k < 32; k += 9) {
+        g.beginPath();
+        g.moveTo(k, 32);
+        g.lineTo(k + 26, 0);
+        g.stroke();
+      }
+      g.strokeStyle = 'rgba(255,255,255,0.10)';
+      g.beginPath();
+      g.arc(16, 22, 11, Math.PI * 1.05, Math.PI * 1.95);
+      g.stroke();
+      g.beginPath();
+      g.arc(16, 22, 6, Math.PI * 1.05, Math.PI * 1.95);
+      g.stroke();
+    });
+    // 4 水域：水平波纹
+    canvases[4] = make(g => {
+      g.lineWidth = 1.2;
+      for (let row = 0; row < 4; row++) {
+        const y = 4 + row * 8;
+        g.strokeStyle = row % 2 ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.08)';
+        g.beginPath();
+        for (let x = 0; x <= 32; x += 2) {
+          const yy = y + Math.sin((x / 32) * Math.PI * 4 + row) * 1.6;
+          if (x === 0) g.moveTo(x, yy);
+          else g.lineTo(x, yy);
+        }
+        g.stroke();
+      }
+    });
+    // 5 沙漠：沙丘弧线
+    canvases[5] = make(g => {
+      g.strokeStyle = 'rgba(110,82,38,0.14)';
+      g.lineWidth = 1.1;
+      for (let row = 0; row < 3; row++) {
+        const y = 6 + row * 11;
+        g.beginPath();
+        for (let x = 0; x <= 32; x += 2) {
+          const yy = y + Math.sin((x / 32) * Math.PI * 2 + row * 1.2) * 3;
+          if (x === 0) g.moveTo(x, yy);
+          else g.lineTo(x, yy);
+        }
+        g.stroke();
+      }
+    });
+    // 6 沼泽：水平短划 + 芦苇点
+    canvases[6] = make(g => {
+      g.strokeStyle = 'rgba(0,0,0,0.18)';
+      g.lineWidth = 1;
+      for (let i = 0; i < 5; i++) {
+        const x = 2 + ((i * 13) % 24);
+        const y = 5 + ((i * 9) % 22);
+        g.beginPath();
+        g.moveTo(x, y);
+        g.lineTo(x + 6, y);
+        g.stroke();
+      }
+      g.fillStyle = 'rgba(255,255,255,0.10)';
+      [[7, 12], [21, 9], [15, 24], [27, 22]].forEach(([x, y]) => g.fillRect(x, y, 1.5, 1.5));
+    });
+    this._terrainPatternCanvases = canvases;
+    return canvases;
+  }
+
+  /** 缓存 2D 平滑渲染所需的细分地形与调色信息（地形数据或配色变化时重建） */
+  _getTerrainSmoothCache(terrainColors) {
+    if (!this.terrainData || typeof TerrainStyler === 'undefined' || typeof TerrainStyler.buildRefinedTerrain !== 'function') return null;
+    const src = this.terrainData;
+    const colorsKey = terrainColors
+      ? [0, 1, 2, 3, 4, 5, 6].map(t => terrainColors[t] || '#cccccc').join(',')
+      : '';
+    if (this._terrainSmoothCache && this._terrainSmoothCache.source === src && this._terrainSmoothCache.colorsKey === colorsKey) {
+      return this._terrainSmoothCache;
+    }
+    const refined = TerrainStyler.buildRefinedTerrain(src, { factor: 2, detailAmp: 1.6, maxCols: 401, maxRows: 401 });
+    if (!refined) return null;
+    const typeColors = new Float32Array(7 * 3);
+    for (let t = 0; t < 7; t++) {
+      const hex = String(terrainColors?.[t] || '#cccccc').replace('#', '');
+      const num = parseInt(hex, 16);
+      const value = Number.isFinite(num) ? num : 0xcccccc;
+      typeColors[t * 3] = ((value >> 16) & 255) / 255;
+      typeColors[t * 3 + 1] = ((value >> 8) & 255) / 255;
+      typeColors[t * 3 + 2] = (value & 255) / 255;
+    }
+    let minE = Infinity;
+    let maxE = -Infinity;
+    for (let i = 0; i < refined.elevation.length; i++) {
+      const e = refined.elevation[i];
+      if (e < minE) minE = e;
+      if (e > maxE) maxE = e;
+    }
+    // 颜色场两级可分离模糊：把分类色块边界过渡成自然渐变（不影响仿真分类/图例）
+    const rc = refined.cols;
+    const rr = refined.rows;
+    const count = rc * rr;
+    let colorField = new Float32Array(count * 3);
+    for (let i = 0, i3 = 0; i < count; i++, i3 += 3) {
+      const t = (refined.terrainType[i] || 0) * 3;
+      colorField[i3] = typeColors[t];
+      colorField[i3 + 1] = typeColors[t + 1];
+      colorField[i3 + 2] = typeColors[t + 2];
+    }
+    const blurColors = (srcField, radius) => {
+      const tmp = new Float32Array(srcField.length);
+      const dst = new Float32Array(srcField.length);
+      const win = radius * 2 + 1;
+      for (let r = 0; r < rr; r++) {
+        for (let c = 0; c < rc; c++) {
+          let sr = 0, sg = 0, sb = 0;
+          for (let k = -radius; k <= radius; k++) {
+            const cc = Math.max(0, Math.min(rc - 1, c + k));
+            const o = (r * rc + cc) * 3;
+            sr += srcField[o]; sg += srcField[o + 1]; sb += srcField[o + 2];
+          }
+          const o = (r * rc + c) * 3;
+          tmp[o] = sr / win; tmp[o + 1] = sg / win; tmp[o + 2] = sb / win;
+        }
+      }
+      for (let r = 0; r < rr; r++) {
+        for (let c = 0; c < rc; c++) {
+          let sr = 0, sg = 0, sb = 0;
+          for (let k = -radius; k <= radius; k++) {
+            const row = Math.max(0, Math.min(rr - 1, r + k));
+            const o = (row * rc + c) * 3;
+            sr += tmp[o]; sg += tmp[o + 1]; sb += tmp[o + 2];
+          }
+          const o = (r * rc + c) * 3;
+          dst[o] = sr / win; dst[o + 1] = sg / win; dst[o + 2] = sb / win;
+        }
+      }
+      return dst;
+    };
+    // 单次小半径模糊：保留道路/河流/街区边界清晰度，仅柔化 25m 细分栅格的台阶
+    colorField = blurColors(colorField, 1);
+    this._terrainSmoothCache = {
+      source: src, colorsKey, refined, typeColors, colorField, minE, maxE: Math.max(maxE, minE + 1)
+    };
+    return this._terrainSmoothCache;
+  }
+
+  /**
+   * 逐像素平滑 2D 地形渲染：双线性采样细分高程/坡度/山体阴影 + 类型颜色软混合 + 自适应等高线，
+   * 消除 50m 方格平涂与硬边界；每瓦片 256×256 像素，按行列预计算映射以减少开销。
+   */
+  drawTerrainSmoothTile(ctx, tileSize, coords, terrainType, elevation, cols, rows, width, height, terrainColors) {
+    if (typeof ctx.createImageData !== 'function' || typeof ctx.putImageData !== 'function') return false;
+    const cache = this._getTerrainSmoothCache(terrainColors);
+    if (!cache) return false;
+    const refined = cache.refined;
+    const rc = refined.cols;
+    const rr = refined.rows;
+    const re = refined.elevation;
+    const rsh = refined.shade;
+    const rsl = refined.slope;
+    const cf = cache.colorField;
+    const tileW = tileSize.x;
+    const tileH = tileSize.y;
+    const img = ctx.createImageData(tileW, tileH);
+    const data = img.data;
+    const mapping = this._terrainGeoMapping();
+    const simSpan = Math.max(1e-9, mapping.simMax - mapping.simMin);
+    const worldSize = tileW * Math.pow(2, coords.z);
+    const originPxX = coords.x * tileW;
+    const originPxY = coords.y * tileH;
+
+    const validX = new Uint8Array(tileW);
+    const gx0 = new Int32Array(tileW);
+    const gx1 = new Int32Array(tileW);
+    const txA = new Float32Array(tileW);
+    for (let px = 0; px < tileW; px++) {
+      const lng = ((originPxX + px + 0.5) / worldSize) * 360 - 180;
+      const sx = ((lng - mapping.lngMin) / mapping.lngRange) * simSpan + mapping.simMin;
+      if (sx < mapping.simMin || sx > mapping.simMax) continue;
+      const gx = Math.max(0, Math.min(rc - 1, ((sx - mapping.simMin) / simSpan) * (rc - 1)));
+      const x0 = Math.floor(gx);
+      validX[px] = 1;
+      gx0[px] = x0;
+      gx1[px] = Math.min(rc - 1, x0 + 1);
+      txA[px] = gx - x0;
+    }
+    const validY = new Uint8Array(tileH);
+    const gy0 = new Int32Array(tileH);
+    const gy1 = new Int32Array(tileH);
+    const tyA = new Float32Array(tileH);
+    for (let py = 0; py < tileH; py++) {
+      const n = Math.PI - (2 * Math.PI * (originPxY + py + 0.5)) / worldSize;
+      const lat = Math.atan(Math.sinh(n)) * 180 / Math.PI;
+      const sy = ((lat - mapping.latMin) / mapping.latRange) * simSpan + mapping.simMin;
+      if (sy < mapping.simMin || sy > mapping.simMax) continue;
+      const gy = Math.max(0, Math.min(rr - 1, ((sy - mapping.simMin) / simSpan) * (rr - 1)));
+      const y0 = Math.floor(gy);
+      validY[py] = 1;
+      gy0[py] = y0;
+      gy1[py] = Math.min(rr - 1, y0 + 1);
+      tyA[py] = gy - y0;
+    }
+
+    const eRange = cache.maxE - cache.minE;
+    const metersPerPixel = simSpan / ((mapping.lngRange / 360) * worldSize);
+    const contourInterval = 50;
+
+    for (let py = 0; py < tileH; py++) {
+      if (!validY[py]) continue;
+      const y0 = gy0[py];
+      const y1 = gy1[py];
+      const ty = tyA[py];
+      const wy0 = 1 - ty;
+      const wy1 = ty;
+      const rowBase0 = y0 * rc;
+      const rowBase1 = y1 * rc;
+      const outRow = py * tileW * 4;
+      for (let px = 0; px < tileW; px++) {
+        if (!validX[px]) continue;
+        const x0 = gx0[px];
+        const x1 = gx1[px];
+        const tx = txA[px];
+        const w00 = (1 - tx) * wy0;
+        const w10 = tx * wy0;
+        const w01 = (1 - tx) * wy1;
+        const w11 = tx * wy1;
+        const i00 = rowBase0 + x0;
+        const i10 = rowBase0 + x1;
+        const i01 = rowBase1 + x0;
+        const i11 = rowBase1 + x1;
+        const e = re[i00] * w00 + re[i10] * w10 + re[i01] * w01 + re[i11] * w11;
+        const sh = rsh[i00] * w00 + rsh[i10] * w10 + rsh[i01] * w01 + rsh[i11] * w11;
+        const sl = rsl[i00] * w00 + rsl[i10] * w10 + rsl[i01] * w01 + rsl[i11] * w11;
+        const o00 = i00 * 3;
+        const o10 = i10 * 3;
+        const o01 = i01 * 3;
+        const o11 = i11 * 3;
+        const r = cf[o00] * w00 + cf[o10] * w10 + cf[o01] * w01 + cf[o11] * w11;
+        const g = cf[o00 + 1] * w00 + cf[o10 + 1] * w10 + cf[o01 + 1] * w01 + cf[o11 + 1] * w11;
+        const b = cf[o00 + 2] * w00 + cf[o10 + 2] * w10 + cf[o01 + 2] * w01 + cf[o11 + 2] * w11;
+
+        const elevT = (e - cache.minE) / eRange;
+        let bright = (0.74 + Math.min(0.55, Math.max(0, elevT) * 0.55)) *
+          (0.78 + Math.min(1.2, Math.max(0.55, sh)) * 0.28);
+        // 等高线：50m 等高距，按局部坡度自适应线宽，仅在有坡度处绘制
+        if (sl > 0.6) {
+          const eStep = Math.tan(sl * Math.PI / 180) * metersPerPixel;
+          if (eStep > 0.25) {
+            const distM = Math.abs(e - Math.round(e / contourInterval) * contourInterval);
+            if (distM < Math.max(0.55, eStep * 0.8)) bright *= 0.76;
+          }
+        }
+        const o = outRow + px * 4;
+        data[o] = Math.max(0, Math.min(255, Math.round(r * bright * 255)));
+        data[o + 1] = Math.max(0, Math.min(255, Math.round(g * bright * 255)));
+        data[o + 2] = Math.max(0, Math.min(255, Math.round(b * bright * 255)));
+        data[o + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    return true;
+  }
+
+  /**
+   * 精确绘制地形栅格：
+   * 每个栅格单元按真实经纬度边界投影到当前缩放级别的瓦片像素，
+   * 只裁剪不拉伸，因此任意缩放级别下同一地形单元始终落在同一地理位置。
    */
   drawTerrainWithTransform(ctx, tileSize, coords, tileBounds, terrainType, elevation, cols, rows, width, height, terrainColors) {
     const cellWidth = width / cols;
     const cellHeight = height / rows;
-    // 仿真 x 随经度增大、y 随纬度增大；瓦片西南角对应最小 x/y，东北角对应最大 x/y
-    const sw = this.geoToSim(tileBounds.south, tileBounds.west);
-    const ne = this.geoToSim(tileBounds.north, tileBounds.east);
+    const mapping = this._terrainGeoMapping();
+    const simSpan = Math.max(1e-9, mapping.simMax - mapping.simMin);
+    const geoToSimF = (lat, lng) => ({
+      x: ((lng - mapping.lngMin) / mapping.lngRange) * simSpan + mapping.simMin,
+      y: ((lat - mapping.latMin) / mapping.latRange) * simSpan + mapping.simMin
+    });
+    const simToGeoF = (sx, sy) => ({
+      lat: mapping.latMin + ((sy - mapping.simMin) / simSpan) * mapping.latRange,
+      lng: mapping.lngMin + ((sx - mapping.simMin) / simSpan) * mapping.lngRange
+    });
 
+    // 当前瓦片覆盖的仿真坐标范围
+    const sw = geoToSimF(tileBounds.south, tileBounds.west);
+    const ne = geoToSimF(tileBounds.north, tileBounds.east);
     const startCol = Math.max(0, Math.floor(sw.x / cellWidth));
     const endCol = Math.min(cols, Math.ceil(ne.x / cellWidth));
     const startRow = Math.max(0, Math.floor(sw.y / cellHeight));
     const endRow = Math.min(rows, Math.ceil(ne.y / cellHeight));
     if (startCol >= endCol || startRow >= endRow) return;
 
-    const cellPxW = tileSize.x / (endCol - startCol);
-    const cellPxH = tileSize.y / (endRow - startRow);
+    // 标准 Web Mercator 投影：与 Leaflet 默认底图/瓦片坐标一致
+    const worldSize = tileSize.x * Math.pow(2, coords.z);
+    const originPxX = coords.x * tileSize.x;
+    const originPxY = coords.y * tileSize.y;
+    const lngToPx = (lng) => ((lng + 180) / 360) * worldSize - originPxX;
+    const latToPx = (lat) => {
+      const sin = Math.max(-0.999999, Math.min(0.999999, Math.sin(lat * Math.PI / 180)));
+      const y = (0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)) * worldSize;
+      return y - originPxY;
+    };
+
+    // 预计算列边界 x 像素、行边界 y 像素（sim y 增大对应纬度增大、像素 y 减小）
+    const colX = new Array(endCol - startCol + 1);
+    for (let col = startCol; col <= endCol; col++) {
+      colX[col - startCol] = lngToPx(simToGeoF(col * cellWidth, 0).lng);
+    }
+    const rowY = new Array(endRow - startRow + 1);
+    for (let row = startRow; row <= endRow; row++) {
+      rowY[row - startRow] = latToPx(simToGeoF(0, row * cellHeight).lat);
+    }
+
+    // 仅当单元格放大到可辨认尺寸时叠加程序化地表纹理（避免缩小时重复填充过密）
+    let terrainPatterns = null;
+    if (typeof ctx.createPattern === 'function' && colX.length > 1 && rowY.length > 1) {
+      const avgW = Math.abs(colX[colX.length - 1] - colX[0]) / (colX.length - 1);
+      const avgH = Math.abs(rowY[rowY.length - 1] - rowY[0]) / (rowY.length - 1);
+      if (avgW >= 7 && avgH >= 7) {
+        const canvases = this._getTerrainPatternCanvases();
+        if (canvases) {
+          terrainPatterns = {};
+          const ox = ((originPxX % 32) + 32) % 32;
+          const oy = ((originPxY % 32) + 32) % 32;
+          for (const key of Object.keys(canvases)) {
+            const canvas = canvases[key];
+            if (!canvas) continue;
+            const pat = ctx.createPattern(canvas, 'repeat');
+            if (!pat) continue;
+            if (typeof pat.setTransform === 'function' && typeof DOMMatrix !== 'undefined') {
+              pat.setTransform(new DOMMatrix([1, 0, 0, 1, -ox, -oy]));
+            }
+            terrainPatterns[key] = pat;
+          }
+        }
+      }
+    }
 
     for (let row = startRow; row < endRow; row++) {
+      const yTop = rowY[row - startRow + 1];   // 北边界（像素更小）
+      const yBottom = rowY[row - startRow];    // 南边界（像素更大）
+      if (yBottom <= 0 || yTop >= tileSize.y) continue;
       for (let col = startCol; col < endCol; col++) {
+        const xLeft = colX[col - startCol];
+        const xRight = colX[col - startCol + 1];
+        if (xRight <= 0 || xLeft >= tileSize.x) continue;
         const idx = row * cols + col;
         const type = terrainType[idx];
         const color = terrainColors[type] || '#CCCCCC';
-        // 高程越高越亮，形成直观的起伏明暗
+        // 高程越高越亮，并结合相邻单元高差做轻微坡面明暗，增强起伏感
         const elev = elevation?.[idx] || 0;
-        ctx.fillStyle = shadeColor(color, 0.72 + Math.min(0.6, elev / 400));
-        ctx.fillRect((col - startCol) * cellPxW, (row - startRow) * cellPxH, cellPxW + 1, cellPxH + 1);
+        let relief = 0;
+        if (elevation && elev > 0) {
+          const eEast = col + 1 < cols ? (elevation[idx + 1] || 0) : elev;
+          const eSouth = row > 0 ? (elevation[idx - cols] || 0) : elev;
+          relief = Math.max(-0.12, Math.min(0.12, ((elev - eEast) + (elev - eSouth)) * 0.004));
+        }
+        const w = Math.max(0.75, xRight - xLeft + 0.5);
+        const h = Math.max(0.75, yBottom - yTop + 0.5);
+        ctx.fillStyle = shadeColor(color, 0.72 + Math.min(0.6, elev / 400) + relief);
+        // 多画 0.5px 防止相邻单元之间出现透明细缝
+        ctx.fillRect(xLeft, yTop, w, h);
+        if (terrainPatterns && terrainPatterns[type]) {
+          ctx.fillStyle = terrainPatterns[type];
+          ctx.fillRect(xLeft, yTop, w, h);
+        }
       }
-    }
-  }
-
-  /**
-   * 简化地形绘制（无演习区域时）
-   */
-  drawTerrainSimple(ctx, tileSize, coords, tileBounds, terrainType, elevation, cols, rows, terrainColors) {
-    // 将经纬度映射到地形网格
-    const lngRange = tileBounds.east - tileBounds.west;
-    const latRange = tileBounds.north - tileBounds.south;
-
-    const pixelsPerCol = tileSize.x / (lngRange * 50); // 估算比例
-    const pixelsPerRow = tileSize.y / (latRange * 50);
-
-    // 简单填充：根据瓦片位置取对应地形颜色
-    const centerCol = Math.floor(cols * ((tileBounds.west + 180) / 360)) % cols;
-    const centerRow = Math.floor(rows * ((90 - tileBounds.north) / 180)) % rows;
-
-    if (centerRow >= 0 && centerRow < rows && centerCol >= 0 && centerCol < cols) {
-      const idx = centerRow * cols + centerCol;
-      const type = terrainType[idx] || 0;
-      const color = terrainColors[type] || '#CCCCCC';
-      const elev = elevation?.[idx] || 0;
-
-      // 填充颜色（带高程明暗）
-      ctx.fillStyle = shadeColor(color, 0.72 + Math.min(0.6, elev / 400));
-      ctx.fillRect(0, 0, tileSize.x, tileSize.y);
-
-      // 绘制网格线
-      ctx.strokeStyle = 'rgba(255,255,255,0.2)';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(0, 0, tileSize.x, tileSize.y);
-
-      // 绘制坐标文字
-      ctx.fillStyle = 'rgba(255,255,255,0.5)';
-      ctx.font = '10px monospace';
-      ctx.fillText(`${coords.z}/${coords.x}/${coords.y}`, 5, 15);
     }
   }
 
@@ -618,7 +1009,7 @@ class Map2D {
   }
 
   createIcons() {
-    const createIcon = (type, side, isDestroyed = false) => {
+    const createIcon = (type, side, isDestroyed = false, hpPercent = null) => {
       const colors = {
         red: '#e74c3c',
         blue: '#3498db'
@@ -797,9 +1188,18 @@ class Map2D {
         default: 'default'
       };
 
+      const shapeKey = shapeMap[type] || 'default';
+      const bodyHtml = (shapes[shapeKey] || shapes.default)
+        .replace('<div style="', '<div class="unit-icon-body" style="');
+      const pct = Number.isFinite(hpPercent) ? Math.max(0, Math.min(100, hpPercent)) : null;
+      const hpColor = pct === null ? '#8b949e' : pct > 50 ? '#35c759' : pct > 25 ? '#f0c419' : '#e5484d';
+      const hpHtml = pct === null
+        ? ''
+        : `<div class="map-hp-bar"><i style="width:${pct.toFixed(1)}%;background:${hpColor};"></i></div>`;
+
       return L.divIcon({
         className: `unit-marker ${isDestroyed ? 'destroyed' : ''}`,
-        html: shapes[shapeMap[type] || 'default'],
+        html: `<div class="unit-icon-wrap">${bodyHtml}${hpHtml}</div>`,
         iconSize: [32, 32],
         iconAnchor: [16, 16]
       });
@@ -832,6 +1232,44 @@ class Map2D {
       .includes(entity.equipmentType);
   }
 
+  /**
+   * 点击单位时显示的基础信息弹窗（只保留基础状态，火力/探测等详细数据在右侧面板查看，
+   * 避免与悬浮提示、右侧「单位实时状态」重复）。
+   */
+  _buildEntityPopupHtml(entity) {
+    const maxHp = entity.maxHp || Math.max(entity.hp || 0, 1);
+    const hpPercent = Math.max(0, Math.min(100, ((entity.hp ?? 0) / maxHp) * 100));
+    const statusMap = {
+      'idle': '待机',
+      'moving': '行军',
+      'attacking': '攻击',
+      'deployed': '部署',
+      'retreating': '撤退',
+      'patrolling': '巡逻'
+    };
+    const statusText = statusMap[entity.status] || entity.status || '待机';
+    const speedKmh = entity.speed ? Math.round(entity.speed * 3.6 * 10) / 10 : 0;
+    const sideColor = entity.side === 'red' ? '#ff6b6b' : '#4dabf7';
+    const statusColor = entity.status === 'attacking' ? '#ff6b6b' : '#51cf66';
+    return `
+      <div class="entity-popup-basic" style="font-size: 12px; line-height: 1.6; min-width: 178px;">
+        <div style="font-weight: bold; font-size: 13px; margin-bottom: 4px; color: ${sideColor};">
+          ${entity.name || entity.id}
+        </div>
+        <div style="display: grid; grid-template-columns: auto 1fr; gap: 2px 10px;">
+          <span style="color: #888;">阵营</span><span>${entity.side === 'red' ? '红军' : '蓝军'}</span>
+          <span style="color: #888;">类型</span><span>${entity.equipmentType || entity.type || '-'}</span>
+          <span style="color: #888;">状态</span><span style="color: ${statusColor};">${statusText}</span>
+          <span style="color: #888;">生命</span><span>${Math.round(entity.hp ?? 0)}/${maxHp} (${Math.round(hpPercent)}%)</span>
+          <span style="color: #888;">速度</span><span>${speedKmh} km/h</span>
+          <span style="color: #888;">航向</span><span>${Math.round(entity.heading || 0)}°</span>
+          <span style="color: #888;">位置</span><span>(${Math.round(entity.x || 0)}, ${Math.round(entity.y || 0)})</span>
+          <span style="color: #888;">高度</span><span>${Math.round(entity.z || 0)}m</span>
+        </div>
+      </div>
+    `;
+  }
+
   updateEntity(entity, showLabels, showRange) {
     const id = entity.id;
     let layer = this.entityLayers.get(id);
@@ -843,132 +1281,93 @@ class Map2D {
 
     // 检测实体是否被摧毁 (HP <= 0 或状态为 destroyed)
     const isDestroyed = entity.hp <= 0 || entity.status === 'destroyed' || entity.isDestroyed;
-
-    const icon = this.icons.createIcon(entity.equipmentType, entity.side, isDestroyed);
+    const maxHp = entity.maxHp || Math.max(entity.hp || 0, 1);
+    const hpPercentRaw = Math.max(0, Math.min(100, ((entity.hp ?? 0) / maxHp) * 100));
+    const icon = this.icons.createIcon(entity.equipmentType, entity.side, isDestroyed, hpPercentRaw);
+    const popupHtml = this._buildEntityPopupHtml(entity);
 
     if (!layer) {
-      // 创建新标记
+      // 创建新标记（bubblingMouseEvents:false 防止点击标记冒泡到地图触发关闭弹窗）
       layer = L.marker([lat, lng], {
-        icon: icon
+        icon: icon,
+        bubblingMouseEvents: false
       });
 
       layer.on('click', (e) => {
-        L.DomEvent.stopPropagation(e);
+        L.DomEvent.stopPropagation(e?.originalEvent || e);
+        // 始终使用该标记最新一帧的实体数据，避免拿到创建时的旧快照
+        const latest = layer._latestEntity || entity;
         // 如果处于删除模式，触发删除而不是显示详情
         if (window.app?.editorMode === 'remove') {
-          window.app.removeEntityById(entity.id);
+          window.app.removeEntityById(latest.id);
         } else {
-          this.onEntityClick?.(entity);
+          this.onEntityClick?.(latest);
         }
       });
 
+      layer.bindPopup(popupHtml, {
+        closeButton: false,
+        className: 'entity-popup'
+      });
+      // 移除 Leaflet bindPopup 自带的点击切换逻辑：它会在本应用选中并打开弹窗后立即把弹窗关掉
+      if (typeof layer._openPopup === 'function') {
+        layer.off('click', layer._openPopup, layer);
+      }
+      layer._popupHtml = popupHtml;
+      layer._destroyedState = isDestroyed;
       layer.addTo(this.map);
       this.entityLayers.set(id, layer);
     } else {
       // 更新位置
       layer.setLatLng([lat, lng]);
+      // 弹窗已绑定，运行时只更新内容，避免每帧重绑导致弹窗关闭或闪烁
+      if (layer._popupHtml !== popupHtml) {
+        layer._popupHtml = popupHtml;
+        layer.setPopupContent(popupHtml);
+      }
+      // 仅击毁状态变化时才重建图标；HP 变化直接更新血条 DOM，
+      // 避免每帧 setIcon 导致已打开的弹窗被关闭
+      if (layer._destroyedState !== isDestroyed) {
+        layer._destroyedState = isDestroyed;
+        layer.setIcon(this.icons.createIcon(entity.equipmentType, entity.side, isDestroyed, hpPercentRaw));
+      } else {
+        const hpFill = layer.getElement()?.querySelector('.map-hp-bar i');
+        if (hpFill) {
+          hpFill.style.width = `${hpPercentRaw.toFixed(1)}%`;
+          hpFill.style.background = hpPercentRaw > 50 ? '#35c759' : hpPercentRaw > 25 ? '#f0c419' : '#e5484d';
+        }
+      }
     }
+    layer._latestEntity = entity;
 
-    // 更新图标（在被击毁时可能变化）
-    layer.setIcon(icon);
-
-    // 空中单位：图标随机头指向旋转，直观体现咬尾与规避
+    // 空中单位：仅旋转图标主体，避免下方血条跟着旋转
     if (this.isAirType(entity)) {
       const el = layer.getElement();
-      if (el) {
-        el.style.transformOrigin = 'center center';
-        el.style.transform = `rotate(${90 - (entity.heading || 0)}deg)`;
+      const bodyEl = el?.querySelector('.unit-icon-body');
+      if (bodyEl) {
+        bodyEl.style.transformOrigin = 'center center';
+        bodyEl.style.transform = `rotate(${90 - (entity.heading || 0)}deg)`;
       }
     }
 
-    // 处理标签显示
+    // 标签：勾选“名称”时显示永久名称标签；取消勾选时不再显示悬停摘要（点击弹窗已提供基础信息）
     if (showLabels) {
-      // 创建或更新标签
       const labelText = entity.name || entity.id;
-      layer.bindTooltip(labelText, {
-        permanent: true,
-        direction: 'top',
-        offset: [0, -16],
-        className: 'unit-label'
-      });
-    } else {
-      // 移除标签
-      if (layer.getTooltip()) {
-        layer.unbindTooltip();
+      if (!layer.getTooltip()) {
+        layer.bindTooltip(labelText, {
+          permanent: true,
+          direction: 'top',
+          offset: [0, -16],
+          className: 'unit-label'
+        });
+        layer._labelText = labelText;
+      } else if (layer._labelText !== labelText) {
+        layer.setTooltipContent(labelText);
+        layer._labelText = labelText;
       }
-    }
-
-    // 更新弹出内容 - 悬浮显示详细信息
-    const hpPercent = (entity.hp / entity.maxHp * 100).toFixed(0);
-    const statusMap = {
-      'idle': '待机',
-      'moving': '行军',
-      'attacking': '攻击',
-      'deployed': '部署',
-      'retreating': '撤退',
-      'patrolling': '巡逻'
-    };
-    const statusText = statusMap[entity.status] || entity.status || '待机';
-
-    // 计算实际速度 (km/h) - 服务端返回的是 m/s，需要转换为 km/h
-    // 1 m/s = 3.6 km/h
-    const speedKmh = entity.speed ? Math.round(entity.speed * 3.6 * 10) / 10 : 0;
-
-    // 计算射速显示 (发/分钟)
-    const fireRateRpm = entity.fireRate ? Math.round(entity.fireRate * 60) : 0;
-
-    layer.bindPopup(`
-      <div style="font-size: 12px; line-height: 1.6; min-width: 200px;">
-        <div style="font-weight: bold; font-size: 14px; margin-bottom: 5px; color: ${entity.side === 'red' ? '#ff6b6b' : '#4dabf7'};">
-          ${entity.name || entity.id}
-        </div>
-        <div style="display: grid; grid-template-columns: auto auto; gap: 3px 10px;">
-          <span style="color: #888;">阵营:</span><span>${entity.side === 'red' ? '红军' : '蓝军'}</span>
-          <span style="color: #888;">类型:</span><span>${entity.equipmentType}</span>
-          <span style="color: #888;">状态:</span><span style="color: ${entity.status === 'attacking' ? '#ff6b6b' : '#51cf66'};">${statusText}</span>
-          <span style="color: #888;">速度:</span><span>${speedKmh} km/h</span>
-          <span style="color: #888;">航向:</span><span>${Math.round(entity.heading || 0)}°</span>
-          <span style="color: #888;">位置:</span><span>(${Math.round(entity.x)}, ${Math.round(entity.y)})</span>
-          <span style="color: #888;">高度:</span><span>${Math.round(entity.z || 0)}m</span>
-          <span style="color: #888;">生命:</span><span>${Math.round(entity.hp)}/${entity.maxHp} (${hpPercent}%)</span>
-        </div>
-        <div style="margin-top: 8px; padding-top: 8px; border-top: 1px solid #444;">
-          <div style="font-weight: bold; color: #8B949E; margin-bottom: 3px;">⚔️ 火力配置</div>
-          <div style="display: grid; grid-template-columns: auto auto; gap: 3px 10px; font-size: 11px;">
-            <span style="color: #888;">射程:</span><span>${entity.range || '-'}m</span>
-            <span style="color: #888;">伤害:</span><span>${entity.damage || '-'}</span>
-            <span style="color: #888;">射速:</span><span>${fireRateRpm > 0 ? fireRateRpm + ' 发/分' : '-'}</span>
-            <span style="color: #888;">精度:</span><span>${entity.accuracy ? Math.round(entity.accuracy * 100) + '%' : '-'}</span>
-            <span style="color: #888;">装甲:</span><span>${entity.armor ? Math.round(entity.armor * 100) + '%' : '-'}</span>
-          </div>
-        </div>
-        <div style="margin-top: 8px; padding-top: 8px; border-top: 1px solid #444;">
-          <div style="font-weight: bold; color: #51cf66; margin-bottom: 3px;">👁️ 探测能力</div>
-          <div style="display: grid; grid-template-columns: auto auto; gap: 3px 10px; font-size: 11px;">
-            <span style="color: #888;">视野:</span><span>${entity.vision || '-'}m</span>
-            <span style="color: #888;">雷达:</span><span>${entity.detection ? (entity.detection * 10) + 'm' : '-'}</span>
-            <span style="color: #888;">探测目标:</span><span>${entity.detectedContacts || 0} 个</span>
-          </div>
-        </div>
-      </div>
-    `, {
-      closeButton: false,
-      className: 'entity-popup'
-    });
-
-    // 添加鼠标悬停显示（只在不显示永久标签时）
-    if (!showLabels) {
-      layer.bindTooltip(`
-        <div style="font-size: 11px;">
-          <b>${entity.name || entity.id}</b> - ${statusText}
-          <br/>速度: ${speedKmh} km/h | 航向: ${Math.round(entity.heading || 0)}°
-          <br/>射程: ${entity.range || '-'}m | 火力: ${entity.damage || '-'}
-        </div>
-      `, {
-        direction: 'top',
-        offset: [0, -10],
-        className: 'entity-tooltip'
-      });
+    } else if (layer.getTooltip()) {
+      layer.unbindTooltip();
+      layer._labelText = null;
     }
 
     // 射程圆圈
@@ -1174,6 +1573,19 @@ class Map2D {
 
   setViewCenter(x, y, zoom = 10) {
     this.map.setView([y / 100, x / 100], zoom);
+  }
+
+  /**
+   * 重新测量当前打开的弹窗尺寸与位置。
+   * 地图容器在 3D 模式下隐藏时打开的弹窗会把宽度算成最小值，切回 2D 后文字溢出；
+   * 地图重新可见并 invalidateSize 后调用此方法即可恢复正常宽度。
+   */
+  refreshPopupLayout() {
+    if (!this.map) return;
+    const popup = this.map._popup;
+    if (popup && this.map.hasLayer(popup) && typeof popup.update === 'function') {
+      popup.update();
+    }
   }
 
   highlightEntity(id, openPopup = true) {
