@@ -12,6 +12,12 @@ const PerceptionSystem = require('./systems/PerceptionSystem');
 const MovementSystem = require('./systems/MovementSystem');
 const AirCombatSystem = require('./systems/AirCombatSystem');
 const { getEquipment, getDamageModifier, isAirEntity } = require('../data/equipment/Database');
+const { getWeaponProfile } = require('../data/equipment/WeaponProfiles');
+const Prng = require('./Prng');
+const CombatResolver = require('./combat/CombatResolver');
+const ScenarioSchema = require('./ScenarioSchema');
+const ObjectiveSystem = require('./ObjectiveSystem');
+const BdaAssessor = require('./analysis/BdaAssessor');
 
 class Simulation {
   constructor(config = {}) {
@@ -24,12 +30,29 @@ class Simulation {
     this.tickRate = config.tickRate || 1000; // ms between ticks
     this.baseTickRate = this.tickRate;       // 常规推演节奏（对决结束后恢复）
 
+    // 确定性随机与统一交战裁决（唯一事实源）
+    this.seed = config.seed ?? null;
+    this.rng = new Prng(this.seed);
+    this.environment = ScenarioSchema.normalizeEnvironment();
+    this.victory = ScenarioSchema.normalizeVictory();
+    this.sideRoe = { red: 'free', blue: 'free' };
+    this.initialForceValues = { red: 0, blue: 0 };
+    this.intel = { red: new Map(), blue: new Map() };
+    this._strikePlans = new Map();
+    this._planSeq = 0;
+    this.bda = new BdaAssessor();
+
     // 初始化子系统
     this.terrain = new TerrainManager(10000, 10000, 50);
-    this.combat = new CombatSystem(this.terrain, this.world);
+    this.resolver = new CombatResolver(this.terrain, this.world, this.rng, { getEntities: () => this.entities });
+    this.resolver.setEnvironment(this.environment);
+    this.combat = new CombatSystem(this.terrain, this.world, this.resolver);
+    this.combat.getEntities = () => this.entities;
     this.perception = new PerceptionSystem(this.terrain, this.world);
     this.movement = new MovementSystem(this.terrain, this.world);
     this.smartAI = new SmartTacticalAI(this.terrain, this.movement, this.world);
+    this.smartAI.combatResolver = this.resolver;
+    this.smartAI.sim = this;
     this.useSmartAI = config.useSmartAI !== false;
     this.aiStyle = 'balanced'; // aggressive, balanced, defensive
 
@@ -66,6 +89,10 @@ class Simulation {
       blueDamage: 0,
       redUnits: 0,
       blueUnits: 0,
+      redShots: 0, blueShots: 0,
+      redHits: 0, blueHits: 0,
+      redAmmoUsed: 0, blueAmmoUsed: 0,
+      redKills: 0, blueKills: 0,
       startTime: null,
       endTime: null
     };
@@ -78,7 +105,10 @@ class Simulation {
       terrain: this.terrain,
       entities: this.entities,
       time: 0,
-      combatEvents: []
+      combatEvents: [],
+      combatResolver: this.resolver,
+      sim: this,
+      onAttack: (attacker, target, result) => this.recordAttackOutcome(attacker, target, result, result?.type === 'indirect' ? 'indirect_fire' : 'direct_fire')
     };
 
     // 预定义AI模板
@@ -230,9 +260,30 @@ class Simulation {
       indirect: equipData.indirect,
       cost: equipData.cost,
 
+      // 统一交战资源/状态/规则（兼容旧扁平字段与 ECS Health）
+      weapon: null,
+      ammo: 0,
+      ammoMax: 0,
+      suppression: 0,
+      damageState: 'intact',
+      effectiveness: 1,
+      roe: ScenarioSchema.normalizeRoe(config.roe, this.sideRoe[config.side] || 'free'),
+      assignedTarget: null,
+      attackPosition: null,
+      underFireUntil: 0,
+      __killRecorded: false,
+
       // 空战参数（AirCombatSystem 使用）
       airCombat: config.airCombat || equipData.airCombat
     };
+    const weaponProfile = getWeaponProfile(config.equipmentType, equipData);
+    entity.weapon = weaponProfile;
+    entity.ammo = Number.isFinite(Number(config.ammo))
+      ? Math.max(0, Math.round(Number(config.ammo)))
+      : weaponProfile.ammo;
+    entity.ammoMax = Math.max(entity.ammo, Number(weaponProfile.ammo) || entity.ammo || 1);
+    entity.suppression = Number.isFinite(Number(config.suppression))
+      ? Math.max(0, Math.min(1, Number(config.suppression))) : 0;
 
     // 同步高度 / 初始高度
     if (isAirEntity(entity)) {
@@ -280,24 +331,44 @@ class Simulation {
       blueDamage: 0,
       redUnits: 0,
       blueUnits: 0,
+      redShots: 0, blueShots: 0,
+      redHits: 0, blueHits: 0,
+      redAmmoUsed: 0, blueAmmoUsed: 0,
+      redKills: 0, blueKills: 0,
       startTime: Date.now(),
       endTime: null
     };
   }
 
-  // 加载想定
+  // 加载想定（v1 兼容 + v2 规则/环境/目标/ROE/seed）
   loadScenario(scenario) {
-    this.currentScenario = scenario;
+    const normalized = ScenarioSchema.normalizeScenario(scenario);
+    if (!normalized.valid) {
+      console.warn(`[想定校验] ${normalized.errors.join('; ')}`);
+    }
+    const sc = normalized.scenario || scenario || {};
+    this.currentScenario = sc;
     this.time = 0;
     this.stepCount = 0;
     this.entities = [];
     this.world.clear();
     this.entityBehaviors.clear();
     this.replay = [];
+    this.seed = sc.seed ?? null;
+    this.rng.reset(this.seed);
+    this.environment = ScenarioSchema.normalizeEnvironment(sc.environment);
+    this.resolver.setEnvironment(this.environment);
+    this.resolver.time = 0;
+    this.victory = ScenarioSchema.normalizeVictory(sc.victory);
+    this.sideRoe = ScenarioSchema.normalizeRoeSettings(sc.roe);
+    this.intel = { red: new Map(), blue: new Map() };
+    this._strikePlans.clear();
+    this._planSeq = 0;
+    this.replayTempResult = null;
     this.resetStats();
     this.resetDuel();
 
-    if (scenario.terrain) {
+    if (sc.terrain) {
       this.terrain.loadFromData(
         scenario.terrain.elevation,
         scenario.terrain.terrainType
@@ -308,7 +379,7 @@ class Simulation {
     // 原位重置（deployByTerrain=false）只保证可通行，不改变既有部署
     const deployed = [];
     const adaptToTerrain = scenario.deployByTerrain !== false;
-    for (const entConfig of scenario.entities || []) {
+    for (const entConfig of sc.entities || []) {
       const equip = getEquipment(entConfig.equipmentType);
       const mobility = equip?.mobility || 'wheeled';
       const x = Number(entConfig.x) || 0;
@@ -324,17 +395,26 @@ class Simulation {
       }
     }
 
+    this.initialForceValues = {
+      red: this.entities.filter(e => e.side === 'red').reduce((s, e) => s + (Number(e.cost) || 0), 0),
+      blue: this.entities.filter(e => e.side === 'blue').reduce((s, e) => s + (Number(e.cost) || 0), 0)
+    };
+    this.bda.captureInitial(this);
     this.updateStats();
     this.recordFrame();
   }
 
   /**
-   * 原位重置：保留当前兵力部署，仅重置时间、血量、统计与回放
+   * 原位重置：保留当前兵力部署与想定规则，仅重置时间、血量、统计与回放
    */
   resetCurrentScenario() {
     const scenario = {
       name: this.currentScenario?.name || '当前想定',
       deployByTerrain: false,
+      seed: this.seed,
+      environment: this.environment,
+      victory: this.victory,
+      roe: this.sideRoe,
       entities: this.entities.map(e => {
         const tf = this._transform(e);
         return {
@@ -346,7 +426,10 @@ class Simulation {
           y: tf.y,
           z: tf.z,
           heading: tf.heading,
-          aiType: e.aiType
+          aiType: e.aiType,
+          roe: e.roe,
+          ammo: e.ammoMax,
+          suppression: 0
         };
       })
     };
@@ -387,12 +470,15 @@ class Simulation {
     this.time += this.dt;
     this.stepCount++;
     this.blackboard.time = this.time;
+    this.resolver.time = this.time;
 
     // 清空上一帧的战斗事件
     this.blackboard.combatEvents = [];
 
     // 2. 感知更新 - 所有单位探测敌情
     this.perception.updatePerception(this.entities);
+    this.updateIntel();
+    this.resolver.updateCondition(this.entities, this.dt);
     this.combat.updateECM(this.entities, this.dt);
 
     // 3a. 空战对决：空中单位由 AirCombatSystem 接管（BFM 子步推进）
@@ -401,31 +487,40 @@ class Simulation {
     } else if (this.useSmartAI) {
       // 3b. AI行为决策 - 使用SmartTacticalAI或原有行为树
       const aiResults = this.smartAI.updateAll(this.entities, this.dt);
-      // 将AI结果转换为战斗事件
+      // 统一由 recordAttackOutcome 记录结构化事件/弹药消耗/击杀
       for (const result of aiResults) {
-        if (result.action === 'fire' && result.hit) {
-          const target = this.entities.find(e => e.id === result.target);
-          const attacker = this.entities.find(e => e.id === result.entityId);
-          if (target && attacker) {
-            this.updateDamageStats(attacker.side, result.damage);
-            this.blackboard.combatEvents.push({
-              step: this.stepCount,
-              time: this.time,
-              attacker: attacker.id,
-              attackerName: attacker.name,
-              attackerSide: attacker.side,
-              target: target.id,
-              targetName: target.name,
-              damage: Math.round(result.damage),
-              hit: result.hit,
-              distance: Math.round(result.distance)
+        if (result.action !== 'fire') continue;
+        const target = this.entities.find(e => e.id === result.target);
+        const attacker = this.entities.find(e => e.id === result.entityId);
+        if (!target || !attacker) continue;
+        if (result.indirect && result.indirectResult) {
+          const ir = result.indirectResult;
+          const base = {
+            type: 'indirect_fire', weapon: ir.weapon, weaponName: ir.weaponName,
+            distance: ir.distance, hitProb: 0.9, hitPos: ir.hitPos,
+            ammoBefore: ir.ammoBefore, ammoAfter: ir.ammoAfter
+          };
+          const hits = Array.isArray(ir.hits) ? ir.hits : [];
+          if (hits.length > 0) {
+            hits.forEach((h, i) => {
+              const hitTarget = this.entities.find(e => e.id === h.targetId);
+              if (!hitTarget) return;
+              this.recordAttackOutcome(attacker, hitTarget, {
+                ...base, hit: h.hit, damage: h.damage, penetrated: h.penetrated,
+                roll: h.roll, targetStateBefore: h.targetStateBefore, targetStateAfter: h.targetStateAfter,
+                hitProb: h.hitProb
+              }, 'indirect_fire', { countShot: i === 0 });
             });
-
-            if (this._health(target).hp <= 0) {
-              this.recordKill(attacker, target);
-            }
+          } else {
+            this.recordAttackOutcome(attacker, target, {
+              ...base, hit: false, damage: 0, penetrated: false,
+              targetStateBefore: result.targetStateBefore || target.damageState,
+              targetStateAfter: result.targetStateAfter || target.damageState
+            }, 'indirect_fire', { countShot: true });
           }
+          continue;
         }
+        this.recordAttackOutcome(attacker, target, result.combatEvent || result, 'direct_fire', { countShot: true });
       }
     } else {
       // 使用原有行为树
@@ -443,8 +538,9 @@ class Simulation {
     // 4. 运动更新
     this.movement.updateMovement(this.entities, this.dt);
 
-    // 5. 更新统计
+    // 5. 更新统计与 BDA 观测
     this.updateStats();
+    this.bda.observeStep(this, this.blackboard.combatEvents);
 
     // 6. 检查结束条件（结束帧由下方统一记录，避免重复序列化）
     this.checkEndConditions();
@@ -639,6 +735,12 @@ class Simulation {
     // 造成伤害类事件（航炮 / 导弹命中 / 脱靶）
     const damage = Math.round(ev.damage || 0);
     this.updateDamageStats(attacker.side, damage);
+    const prefix = attacker.side === 'red' ? 'red' : 'blue';
+    if (ev.kind === 'cannon') {
+      this.stats[`${prefix}Shots`] = (this.stats[`${prefix}Shots`] || 0) + 1;
+      if (ev.hit) this.stats[`${prefix}Hits`] = (this.stats[`${prefix}Hits`] || 0) + 1;
+      this.stats[`${prefix}AmmoUsed`] = (this.stats[`${prefix}AmmoUsed`] || 0) + (Number.isFinite(ev.ammoBefore) && Number.isFinite(ev.ammoAfter) ? Math.max(0, ev.ammoBefore - ev.ammoAfter) : 1);
+    }
     this.blackboard.combatEvents.push({
       ...base,
       type: ev.kind,
@@ -647,8 +749,16 @@ class Simulation {
       attackerSide: attacker.side,
       target: target.id,
       targetName: target.name,
+      targetSide: target.side,
       damage,
       hit: !!ev.hit,
+      weapon: ev.weapon,
+      weaponName: ev.weaponName,
+      hitProb: ev.hitProb,
+      ammoBefore: ev.ammoBefore,
+      ammoAfter: ev.ammoAfter,
+      targetStateBefore: ev.targetStateBefore,
+      targetStateAfter: ev.targetStateAfter,
       reason: ev.reason || null,
       distance: ev.distance
     });
@@ -659,33 +769,18 @@ class Simulation {
     }
   }
 
-  // 自动目标识别与交战处理
+  // 自动目标识别与交战处理（行为树实体已通过 onAttack 回调记录，避免重复开火）
   processAutoEngagement() {
     for (const entity of this.entities) {
       if (this._health(entity).hp <= 0) continue;
+      if (this.entityBehaviors.has(entity.id)) continue;
 
       // 所有存活单位自动攻击射程内的敌方目标
       const target = this.findBestTarget(entity);
       if (target) {
         const result = this.combat.resolveDirectFire(entity, target, this.dt);
         if (result) {
-          this.updateDamageStats(entity.side, result.damage);
-          this.blackboard.combatEvents.push({
-            step: this.stepCount,
-            time: this.time,
-            attacker: entity.id,
-            attackerName: entity.name,
-            attackerSide: entity.side,
-            target: target.id,
-            targetName: target.name,
-            damage: Math.round(result.damage),
-            hit: result.hit,
-            distance: Math.round(result.distance)
-          });
-
-          if (this._health(target).hp <= 0) {
-            this.recordKill(entity, target);
-          }
+          this.recordAttackOutcome(entity, target, result, 'direct_fire');
         }
       }
     }
@@ -772,25 +867,111 @@ class Simulation {
     return bestTarget;
   }
 
+  /** 更新本方情报接触记忆（供评估/筹划/BDA 红蓝视角使用，不暴露敌方隐蔽血量） */
+  updateIntel() {
+    for (const side of ['red', 'blue']) {
+      if (!(this.intel[side] instanceof Map)) this.intel[side] = new Map();
+      const map = this.intel[side];
+      for (const entity of this.entities) {
+        if (entity.side === side || this._health(entity).hp <= 0) continue;
+        for (const contact of entity.detectedContacts || []) {
+          if (!contact || !contact.id) continue;
+          const target = this.entities.find(e => e.id === contact.id);
+          if (!target || target.side === side) continue;
+          map.set(contact.id, {
+            id: contact.id,
+            side: target.side,
+            name: target.name,
+            equipmentType: target.equipmentType,
+            x: Math.round(contact.x ?? this._transform(target).x),
+            y: Math.round(contact.y ?? this._transform(target).y),
+            confidence: Number.isFinite(Number(contact.confidence)) ? Number(contact.confidence) : 0.6,
+            lastSeen: Number.isFinite(Number(contact.lastSeen)) ? Number(contact.lastSeen) : this.time,
+            updatedAt: this.time
+          });
+        }
+      }
+    }
+  }
+
+  /** 将一次攻击结果统一写入事件流、弹药/命中统计、目标状态与击杀记录 */
+  recordAttackOutcome(attacker, target, result, type = 'direct_fire', options = {}) {
+    if (!attacker || !target || !result) return;
+    const damage = Math.round(Number(result.damage) || 0);
+    const hit = result.hit !== undefined ? !!result.hit : damage > 0;
+    const prefix = attacker.side === 'red' ? 'red' : 'blue';
+    if (hit) this.updateDamageStats(attacker.side, damage);
+    if (options.countShot !== false) {
+      this.stats[`${prefix}Shots`] = (this.stats[`${prefix}Shots`] || 0) + 1;
+      if (hit) this.stats[`${prefix}Hits`] = (this.stats[`${prefix}Hits`] || 0) + 1;
+      let ammoUsed = 1;
+      if (Number.isFinite(Number(result.ammoBefore)) && Number.isFinite(Number(result.ammoAfter))) {
+        ammoUsed = Math.max(0, Number(result.ammoBefore) - Number(result.ammoAfter));
+      }
+      this.stats[`${prefix}AmmoUsed`] = (this.stats[`${prefix}AmmoUsed`] || 0) + ammoUsed;
+    }
+    this.blackboard.combatEvents.push({
+      step: this.stepCount,
+      time: this.time,
+      type: result.type === 'indirect' ? 'indirect_fire' : (type || 'direct_fire'),
+      attacker: attacker.id,
+      attackerName: attacker.name,
+      attackerSide: attacker.side,
+      target: target.id,
+      targetName: target.name,
+      targetSide: target.side,
+      damage,
+      hit,
+      distance: Math.round(Number(result.distance) || 0),
+      hitProb: result.hitProb,
+      roll: result.roll,
+      penetrationProb: result.penetrationProb,
+      penetrated: result.penetrated,
+      weapon: result.weapon,
+      weaponName: result.weaponName,
+      ammoBefore: result.ammoBefore,
+      ammoAfter: result.ammoAfter,
+      targetStateBefore: result.targetStateBefore,
+      targetStateAfter: result.targetStateAfter || target.damageState,
+      hitPos: result.hitPos || null,
+      reason: result.reason || null,
+      factors: result.factors || null
+    });
+    if (this._health(target).hp <= 0 && !target.__killRecorded) {
+      target.__killRecorded = true;
+      this.recordKill(attacker, target);
+    }
+  }
+
   // 记录击杀
   recordKill(attacker, victim) {
     if (victim.side === 'red') {
       this.stats.blueCasualties++;
+      this.stats.blueKills = (this.stats.blueKills || 0);
     } else {
       this.stats.redCasualties++;
     }
+    if (attacker) {
+      const prefix = attacker.side === 'red' ? 'red' : 'blue';
+      this.stats[`${prefix}Kills`] = (this.stats[`${prefix}Kills`] || 0) + 1;
+    }
 
-    // 标记受害者为已摧毁状态
+    // 标记受害者状态
     victim.status = 'destroyed';
-    this._health(victim).hp = 0;
+    victim.hp = 0;
+    if (this.world && this.world.getHealth) {
+      const h = this.world.getHealth(victim);
+      if (h) h.hp = 0;
+    }
+    if (this.resolver) this.resolver.refreshCondition(victim);
 
     this.blackboard.combatEvents.push({
       step: this.stepCount,
       time: this.time,
       type: 'kill',
-      killer: attacker.id,
-      killerName: attacker.name,
-      killerSide: attacker.side,
+      killer: attacker?.id,
+      killerName: attacker?.name,
+      killerSide: attacker?.side,
       victim: victim.id,
       victimName: victim.name,
       victimSide: victim.side
@@ -830,35 +1011,13 @@ class Simulation {
   }
 
   checkEndConditions() {
-    // 空战对决的胜负由 AirCombatSystem 判定
     if (this.duelMode) return;
-
-    // 场景为空时不判定（演习初始状态）
     if (this.entities.length === 0) return;
-
-    // 按阵营存活单位数判定（空中单位同样计入，否则纯空战场景会立刻判平局）
-    const redUnits = this.entities.filter(e => e.side === 'red' && this._health(e).hp > 0);
-    const blueUnits = this.entities.filter(e => e.side === 'blue' && this._health(e).hp > 0);
-
-    let winner = null;
-    let reason = '';
-
-    if (redUnits.length === 0 && blueUnits.length === 0) {
-      winner = 'draw';
-      reason = '双方部队全部损失';
-    } else if (redUnits.length === 0) {
-      winner = 'blue';
-      reason = '红军部队全部被歼灭';
-    } else if (blueUnits.length === 0) {
-      winner = 'red';
-      reason = '蓝军部队全部被歼灭';
-    }
-
-    if (winner) {
+    const evaluated = ObjectiveSystem.evaluate(this);
+    if (evaluated && evaluated.ended) {
       this.stats.endTime = Date.now();
-      this.stats.winner = winner;
-      this.stats.endReason = reason;
-      // 结束帧由 step() 在检查结束条件后统一记录，确保包含获胜信息且不重复序列化
+      this.stats.winner = evaluated.winner;
+      this.stats.endReason = evaluated.reason;
       this.stop();
     }
   }
@@ -892,6 +1051,14 @@ class Simulation {
       accuracy: e.accuracy,
       armor: e.armor,
       status: e.status,
+      ammo: e.ammo,
+      ammoMax: e.ammoMax,
+      weapon: e.weapon ? { key: e.weapon.key, name: e.weapon.name, category: e.weapon.category } : undefined,
+      suppression: Math.round((Number(e.suppression) || 0) * 100) / 100,
+      damageState: e.damageState || (this.resolver ? this.resolver.deriveDamageState(e) : undefined),
+      effectiveness: e.effectiveness,
+      roe: e.roe || 'free',
+      assignedTarget: e.assignedTarget || e.attackTarget?.id || null,
       detectedContacts: e.detectedContacts?.length || 0,
       // 空中姿态（3D 俯仰/滚转渲染）
       pitch: isAirEntity(e) ? Math.round((e.pitch || 0) * 10) / 10 : undefined,
@@ -962,6 +1129,10 @@ class Simulation {
       duel: this.duelMode ? this.airCombat.getSnapshot(this.entities) : null,
       missiles: this.duelMode ? this.duelMissiles : [],
       trails: this.duelMode ? this.duelTrails : [],
+      environment: this.environment,
+      victory: this.victory,
+      sideRoe: this.sideRoe,
+      seed: this.seed,
       terrain: this.terrain ? {
         width: this.terrain.width,
         height: this.terrain.height,
@@ -1004,6 +1175,105 @@ class Simulation {
     entity.status = 'attacking';
 
     return true;
+  }
+
+  /** 更新想定规则/环境/胜利条件/ROE/seed（编辑或结束阶段，保留当前实体） */
+  applyScenarioSettings(settings = {}) {
+    if (!settings || typeof settings !== 'object') return false;
+    let changed = false;
+    if (settings.seed !== undefined) {
+      const seed = settings.seed === null || settings.seed === '' ? null : Number(settings.seed);
+      if (seed === null || Number.isFinite(seed)) {
+        this.seed = seed === null ? null : (seed >>> 0);
+        this.rng.reset(this.seed);
+        changed = true;
+      }
+    }
+    if (settings.environment) {
+      const envInput = { ...this.environment, ...settings.environment };
+      // 切换气象/时段时清掉旧派生修正值，按新气象/时段重新推导；显式传入的修正值才保留
+      if ((settings.environment.weather !== undefined || settings.environment.timeOfDay !== undefined) &&
+          settings.environment.visibilityModifier === undefined && settings.environment.accuracyModifier === undefined) {
+        delete envInput.visibilityModifier;
+        delete envInput.accuracyModifier;
+      }
+      this.environment = ScenarioSchema.normalizeEnvironment(envInput);
+      this.resolver.setEnvironment(this.environment);
+      changed = true;
+    }
+    if (settings.victory) {
+      this.victory = ScenarioSchema.normalizeVictory({ ...this.victory, ...settings.victory });
+      changed = true;
+    }
+    if (settings.roe) {
+      const next = ScenarioSchema.normalizeRoeSettings({ ...this.sideRoe, ...settings.roe });
+      for (const side of ['red', 'blue']) {
+        if (next[side] !== this.sideRoe[side]) {
+          this.sideRoe[side] = next[side];
+          for (const e of this.entities) {
+            if (e.side === side) e.roe = next[side];
+          }
+          changed = true;
+        }
+      }
+    }
+    if (this.currentScenario) {
+      this.currentScenario = {
+        ...this.currentScenario,
+        seed: this.seed,
+        environment: this.environment,
+        victory: this.victory,
+        roe: this.sideRoe
+      };
+    }
+    return changed;
+  }
+
+  setSideRoe(side, roe) {
+    if (!['red', 'blue'].includes(side)) return false;
+    const normalized = ScenarioSchema.normalizeRoe(roe, null);
+    if (!normalized) return false;
+    this.sideRoe[side] = normalized;
+    for (const e of this.entities) {
+      if (e.side === side) e.roe = normalized;
+    }
+    return true;
+  }
+
+  setUnitRoe(entityId, roe) {
+    const entity = this.entities.find(e => e.id === entityId);
+    const normalized = ScenarioSchema.normalizeRoe(roe, null);
+    if (!entity || !normalized) return false;
+    entity.roe = normalized;
+    return true;
+  }
+
+  /** 应用打击方案（将分配写入射手 attackTarget/assignedTarget/推荐阵位） */
+  applyStrikePlan(plan, options = {}) {
+    const list = Array.isArray(plan?.assignments) ? plan.assignments : (Array.isArray(plan) ? plan : []);
+    const selected = Array.isArray(options.selectedKeys) ? new Set(options.selectedKeys) : null;
+    let applied = 0;
+    let skipped = 0;
+    for (const a of list) {
+      if (!a) continue;
+      if (selected && !selected.has(`${a.shooterId}->${a.targetId}`)) continue;
+      const shooter = this.entities.find(e => e.id === a.shooterId);
+      const target = this.entities.find(e => e.id === a.targetId);
+      if (!shooter || !target || this._health(shooter).hp <= 0 || this._health(target).hp <= 0 || shooter.side === target.side) {
+        skipped++;
+        continue;
+      }
+      shooter.attackTarget = target;
+      shooter.assignedTarget = target.id;
+      shooter.aiOverride = true;
+      shooter.status = 'attacking';
+      shooter.moveTarget = null;
+      shooter.attackPosition = a.recommendedPosition && Number.isFinite(Number(a.recommendedPosition.x))
+        ? { x: Number(a.recommendedPosition.x), y: Number(a.recommendedPosition.y) }
+        : null;
+      applied++;
+    }
+    return { applied, skipped, planId: plan?.planId || null };
   }
 
   // 命令实体原地部署/固守
@@ -1104,7 +1374,15 @@ class Simulation {
       effects: {
         deployed: entity.deployed || false,
         aiOverride: entity.aiOverride || false,
-        holdPosition: entity.holdPosition || null
+        holdPosition: entity.holdPosition || null,
+        ammo: entity.ammo,
+        ammoMax: entity.ammoMax,
+        weapon: entity.weapon,
+        suppression: entity.suppression,
+        damageState: entity.damageState,
+        effectiveness: entity.effectiveness,
+        roe: entity.roe,
+        assignedTarget: entity.assignedTarget || null
       },
 
       // 目标信息

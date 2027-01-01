@@ -16,6 +16,8 @@ class SmartTacticalAI {
     this.terrain = terrain;
     this.movementSystem = movementSystem;
     this.world = world || movementSystem?.world || null;
+    this.combatResolver = null;
+    this.sim = null;
 
     // 初始化战术学习器
     this.learner = new TacticalLearner(this.world);
@@ -159,8 +161,20 @@ class SmartTacticalAI {
       if (!target || this._health(target).hp <= 0 || target.side === entity.side) {
         entity.aiOverride = false;
         entity.attackTarget = null;
+        entity.attackPosition = null;
         entity.status = 'idle';
         return null;
+      }
+      // 若有推荐射击阵位且当前不在射程内，先机动到阵位再开火
+      if (entity.attackPosition) {
+        const tf = this._transform(entity);
+        const tgtTf = this._transform(target);
+        const distPos = Math.hypot(entity.attackPosition.x - tf.x, entity.attackPosition.y - tf.y);
+        const distTarget = Math.hypot(tgtTf.x - tf.x, tgtTf.y - tf.y);
+        if (distPos > 25 && distTarget > (entity.range || 100)) {
+          const mv = this.moveToPosition(entity, entity.attackPosition.x, entity.attackPosition.y, 20, dt);
+          return mv ? { ...mv, source: 'command' } : null;
+        }
       }
       const result = this.executeAttack(entity, target, memory, dt);
       return result ? { ...result, source: 'command' } : null;
@@ -402,6 +416,15 @@ class SmartTacticalAI {
    * 如果启用了学习，会使用学习器优化选择
    */
   selectBestTarget(entity, enemies, memory, allies) {
+    // 优先执行目标分配结果（工整协同，避免各打各的）
+    if (entity.assignedTarget) {
+      const assigned = enemies.find(e => e.entity && e.entity.id === entity.assignedTarget);
+      if (assigned && this._health(assigned.entity).hp > 0) {
+        return assigned.entity;
+      }
+      entity.assignedTarget = null;
+      if (memory) memory.assignedTarget = null;
+    }
     // 如果启用学习，使用学习器选择目标
     if (this.enableLearning && this.learner) {
       const learnedTarget = this.learner.selectTargetWithLearning(entity, enemies, {
@@ -465,21 +488,19 @@ class SmartTacticalAI {
    * 计算命中概率（用于目标评估）
    */
   calculateHitProbability(attacker, target, distance) {
+    if (this.combatResolver) {
+      return this.combatResolver.computeFactors(attacker, target, { position: this._transform(attacker) }).hitProb;
+    }
     let prob = attacker.accuracy || 0.7;
-
-    // 射程衰减
-    const rangeRatio = distance / attacker.range;
+    const rangeRatio = distance / Math.max(1, attacker.range || 100);
     prob *= Math.max(0.3, 1 - rangeRatio * 0.5);
-
-    // 目标机动惩罚
-    if (target.mobility === 'flight') prob *= 0.7;
-
-    // 地形隐蔽
+    if (target.mobilityType === 'flight' || target.category === 'air') prob *= 0.7;
     const targetTf = this._transform(target);
     const terrain = this.terrain.getTerrainParams(targetTf.x, targetTf.y);
     prob *= (1 - (terrain.cover || 0) * 0.3);
-
-    return prob;
+    const suppression = Math.max(0, Math.min(1, Number(attacker.suppression) || 0));
+    prob *= (1 - suppression * 0.35);
+    return Math.max(0.01, Math.min(0.98, prob));
   }
 
   /**
@@ -516,74 +537,102 @@ class SmartTacticalAI {
     if (!target) return null;
     const targetHp = this._health(target);
     if (targetHp.hp <= 0) return null;
+    const resolver = this.combatResolver;
+    const entityTf = this._transform(entity);
+    const targetTf = this._transform(target);
+    const dist = Math.hypot((targetTf.x || 0) - (entityTf.x || 0), (targetTf.y || 0) - (entityTf.y || 0));
+    const attackStart = memory.engagementStart || Date.now();
+
+    if (!resolver) {
+      // 无 resolver 的独立调用（兼容旧测试/工具）：保留原有简化裁决
+      entity.status = 'attacking';
+      memory.lastTargetId = target.id;
+      memory.engagementCount = (memory.engagementCount || 0) + 1;
+      if (dist > (entity.range || 100)) return this.moveToPosition(entity, targetTf.x, targetTf.y, (entity.range || 100) * 0.8, dt);
+      if (entity.fireCooldown > 0) { entity.fireCooldown -= dt; return { action: 'waiting', target: target.id }; }
+      const hitProb = (entity.accuracy || 0.7) * Math.max(0.3, 1 - (dist / (entity.range || 100)) * 0.5);
+      const hit = Math.random() < hitProb;
+      let damage = 0;
+      if (hit) {
+        damage = (entity.damage || 10) * (0.8 + Math.random() * 0.4);
+        targetHp.hp = Math.max(0, targetHp.hp - damage);
+      }
+      entity.fireCooldown = 1 / (entity.fireRate || 1);
+      return { action: 'fire', target: target.id, hit, damage, distance: dist, kill: targetHp.hp <= 0 };
+    }
+
+    // 弹药/ROE 约束检查（人工显式攻击目标视为开火授权）
+    if (entity.ammo !== undefined && entity.ammo <= 0 && !(entity.ammo === undefined)) {
+      entity.status = 'out_of_ammo';
+      return { action: 'hold_fire', target: target.id, reason: 'no_ammo' };
+    }
+    if (!resolver.canEngage(entity, target)) {
+      return { action: 'hold_fire', target: target.id, blockedByRoe: true, reason: `roe:${entity.roe || 'free'}` };
+    }
+
+    const weapon = resolver.getWeapon(entity);
+    const isIndirect = !!entity.indirect || weapon.category === 'indirect';
+
+    // 超出射程：接近目标（进入射程后由统一裁决执行）
+    if (dist > (entity.range || 100)) {
+      return this.moveToPosition(entity, targetTf.x, targetTf.y, (entity.range || 100) * 0.8, dt);
+    }
 
     entity.status = 'attacking';
     memory.lastTargetId = target.id;
-    memory.engagementCount++;
+    memory.engagementCount = (memory.engagementCount || 0) + 1;
+    if (!memory.engagementStart) memory.engagementStart = attackStart;
 
-    // 记录攻击开始时间（用于学习）
-    const attackStart = memory.engagementStart || Date.now();
-    if (!memory.engagementStart || memory.lastTargetId !== target.id) {
-      memory.engagementStart = Date.now();
+    if (isIndirect) {
+      if (entity.fireCooldown > 0) {
+        entity.fireCooldown -= dt;
+        return { action: 'waiting', target: target.id };
+      }
+      const result = resolver.resolveIndirectFire(entity, { x: targetTf.x, y: targetTf.y }, dt, this.sim?.entities || null);
+      if (!result) return { action: 'waiting', target: target.id };
+      const kill = (result.hits || []).some(h => h.hit && h.targetStateAfter === 'destroyed');
+      if (this.enableLearning && this.learner) {
+        this.learner.learnFromOutcome({
+          attackerId: entity.id, targetId: target.id, damage: result.damage || 0,
+          hit: !!result.hit, kill, duration: (Date.now() - attackStart) / 1000
+        });
+      }
+      return {
+        action: 'fire', target: target.id, hit: !!result.hit, damage: result.damage || 0,
+        distance: result.distance || dist, kill, indirect: true, indirectResult: result,
+        weapon: result.weapon, weaponName: result.weaponName, hitProb: result.hitProb,
+        ammoBefore: result.ammoBefore, ammoAfter: result.ammoAfter,
+        targetStateBefore: target.damageState, targetStateAfter: target.damageState
+      };
     }
 
-    // 计算距离和命中
-    const entityTf = this._transform(entity);
-    const targetTf = this._transform(target);
-    const dist = Math.hypot(targetTf.x - entityTf.x, targetTf.y - entityTf.y);
-
-    // 超出射程，需要接近
-    if (dist > entity.range) {
-      return this.moveToPosition(entity, targetTf.x, targetTf.y, entity.range * 0.8, dt);
-    }
-
-    // 检查射界和冷却
-    if (entity.fireCooldown > 0) {
-      entity.fireCooldown -= dt;
+    const result = resolver.resolveDirectFire(entity, target, dt);
+    if (!result) {
+      if (entity.ammo !== undefined && entity.ammo <= 0) {
+        entity.status = 'out_of_ammo';
+        return { action: 'hold_fire', target: target.id, reason: 'no_ammo' };
+      }
+      if (!resolver.canEngage(entity, target)) {
+        return { action: 'hold_fire', target: target.id, blockedByRoe: true };
+      }
       return { action: 'waiting', target: target.id };
     }
-
-    // 计算命中
-    const hitProb = this.calculateHitProbability(entity, target, dist);
-    const hit = Math.random() < hitProb;
-
-    let damage = 0;
-    let kill = false;
-
-    if (hit) {
-      damage = entity.damage * (0.8 + Math.random() * 0.4);
-      targetHp.hp -= damage;
-      memory.damageDealt += damage;
-
-      // 检查是否击杀
-      if (targetHp.hp <= 0) {
-        kill = true;
-        memory.engagementStart = null;
-      }
-    }
-
-    // 设置冷却
-    entity.fireCooldown = 1 / (entity.fireRate || 1);
-
-    // 学习反馈
+    memory.damageDealt = (memory.damageDealt || 0) + (result.damage || 0);
+    const kill = targetHp.hp <= 0;
+    if (kill) memory.engagementStart = null;
     if (this.enableLearning && this.learner) {
       this.learner.learnFromOutcome({
-        attackerId: entity.id,
-        targetId: target.id,
-        damage: damage,
-        hit: hit,
-        kill: kill,
-        duration: (Date.now() - attackStart) / 1000
+        attackerId: entity.id, targetId: target.id, damage: result.damage || 0,
+        hit: !!result.hit, kill, duration: (Date.now() - attackStart) / 1000
       });
     }
-
     return {
-      action: 'fire',
-      target: target.id,
-      hit: hit,
-      damage: damage,
-      distance: dist,
-      kill: kill
+      action: 'fire', target: target.id, hit: result.hit, damage: result.damage || 0,
+      distance: result.distance || dist, kill,
+      combatEvent: result, weapon: result.weapon, weaponName: result.weaponName,
+      hitProb: result.hitProb, penetrated: result.penetrated, roll: result.roll,
+      ammoBefore: result.ammoBefore, ammoAfter: result.ammoAfter,
+      targetStateBefore: result.targetStateBefore, targetStateAfter: result.targetStateAfter
     };
   }
 
@@ -839,71 +888,63 @@ class SmartTacticalAI {
    * 为一方阵营分配攻击目标
    */
   assignTargetsForSide(units, allEntities) {
-    // 找出所有敌方单位
     const enemies = allEntities.filter(e =>
       this._health(e).hp > 0 && e.side !== units[0]?.side
     );
-
     if (enemies.length === 0) return;
 
-    // 局部缓存本方法内不会变化的组件引用，避免 O(N×M) 重复查表
-    const tfCache = new Map();
-    const hpCache = new Map();
-    const tfOf = (e) => {
-      let tf = tfCache.get(e.id);
-      if (!tf) { tf = this._transform(e); tfCache.set(e.id, tf); }
-      return tf;
-    };
-    const hpOf = (e) => {
-      let hp = hpCache.get(e.id);
-      if (!hp) { hp = this._health(e); hpCache.set(e.id, hp); }
-      return hp;
-    };
+    const resolver = this.combatResolver;
+    const tfOf = (e) => this._transform(e);
+    const hpOf = (e) => this._health(e);
+    const assignedDamage = new Map();
+    const usedShooters = new Set();
 
-    // 创建成本矩阵：[己方单位, 敌方目标]
-    const costMatrix = [];
+    const candidates = [];
     for (const unit of units) {
-      const row = [];
+      if (hpOf(unit).hp <= 0) continue;
+      if (unit.ammo !== undefined && unit.ammo <= 0) continue;
       const unitTf = tfOf(unit);
       for (const enemy of enemies) {
+        if (resolver && !resolver.canEngage(unit, enemy)) continue;
         const enemyTf = tfOf(enemy);
         const dist = Math.hypot(enemyTf.x - unitTf.x, enemyTf.y - unitTf.y);
-        const canAttack = dist <= unit.range && this.canDetect(unit, enemy, dist);
-
-        if (!canAttack) {
-          row.push(Infinity);
-          continue;
+        if (dist > (unit.range || 0) || !this.canDetect(unit, enemy, dist)) continue;
+        let cost;
+        let expectedDamage;
+        if (resolver) {
+          const preview = resolver.preview(unit, enemy, { weapon: resolver.getWeapon(unit), targetProb: 0.7 });
+          if (!Number.isFinite(preview.shotsToNeutralize)) continue;
+          expectedDamage = preview.expectedDamagePerShot || 0;
+          const shots = preview.shotsToNeutralize;
+          cost = shots / Math.max(0.05, (unit.fireRate || 1)) * 0.5 + dist / 10000;
+          // 高威胁/高价值目标降低成本（优先）
+          const value = Number(enemy.cost) || 10;
+          cost -= Math.min(1.5, value / 400);
+        } else {
+          const dmgPerShot = (unit.damage || 10) * (unit.accuracy || 0.7);
+          cost = hpOf(enemy).hp / Math.max(1, dmgPerShot * (unit.fireRate || 1));
+          expectedDamage = dmgPerShot;
         }
-
-        // 计算分配此目标的价值（越低越好）
-        const dmgPerShot = unit.damage * unit.accuracy;
-        const timeToKill = hpOf(enemy).hp / Math.max(1, dmgPerShot * unit.fireRate);
-        const travelTime = (dist - unit.range) / Math.max(1, unit.speed / 3.6);
-
-        // 优先打能最快消灭的目标
-        const cost = timeToKill + travelTime * 0.5;
-        row.push(cost);
+        candidates.push({ unit, enemy, cost, expectedDamage });
       }
-      costMatrix.push(row);
     }
-
-    // 简单的贪心分配（每个单位选择最佳目标）
-    for (let i = 0; i < units.length; i++) {
-      const unit = units[i];
-      const costs = costMatrix[i];
-      let bestTargetIdx = -1;
-      let minCost = Infinity;
-
-      for (let j = 0; j < enemies.length; j++) {
-        if (costs[j] < minCost) {
-          minCost = costs[j];
-          bestTargetIdx = j;
-        }
-      }
-
-      if (bestTargetIdx >= 0) {
-        const memory = this.getMemory(unit.id);
-        memory.assignedTarget = enemies[bestTargetIdx].id;
+    candidates.sort((a, b) => a.cost - b.cost || (a.unit.id < b.unit.id ? -1 : 1));
+    for (const c of candidates) {
+      if (usedShooters.has(c.unit.id)) continue;
+      const memory = this.getMemory(c.unit.id);
+      const enemyHp = Math.max(1, hpOf(c.enemy).hp);
+      // 避免过度集中：已有期望伤害超过目标血量的 1.2 倍则跳过
+      if ((assignedDamage.get(c.enemy.id) || 0) > enemyHp * 1.2) continue;
+      c.unit.assignedTarget = c.enemy.id;
+      memory.assignedTarget = c.enemy.id;
+      usedShooters.add(c.unit.id);
+      assignedDamage.set(c.enemy.id, (assignedDamage.get(c.enemy.id) || 0) + Math.max(c.expectedDamage, 1));
+    }
+    // 清理已死亡目标的陈旧分配
+    for (const unit of units) {
+      if (unit.assignedTarget) {
+        const target = allEntities.find(e => e.id === unit.assignedTarget);
+        if (!target || hpOf(target).hp <= 0) unit.assignedTarget = null;
       }
     }
   }
@@ -997,7 +1038,7 @@ class SmartTacticalAI {
 
     // 为未编队的单位寻找或创建编队
     const unassigned = entities.filter(e =>
-      !e.formationId && this._health(e).hp > 0 && e.type !== 'air' && e.type !== 'artillery'
+      !e.formationId && this._health(e).hp > 0 && e.category !== 'air' && e.equipmentType !== 'artillery'
     );
 
     for (const entity of unassigned) {

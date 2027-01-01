@@ -21,7 +21,9 @@ const KNOWN_COMMANDS = new Set([
   'setLearningEnabled', 'getLearningReport', 'getEntityDetails',
   'setEntityPath', 'setEntityAI',
   'saveReplay', 'listReplays', 'replayInfo', 'loadReplay', 'deleteReplay', 'replay', 'replayExit',
-  'getTerrain', 'getState', 'setTerrainPreset', 'reset', 'loadSampleScenario', 'clearAllEntities'
+  'getTerrain', 'getState', 'setTerrainPreset', 'reset', 'loadSampleScenario', 'clearAllEntities',
+  'setScenarioSettings', 'setSideRoe', 'setUnitRoe',
+  'getOperationalAssessment', 'planStrike', 'applyStrikePlan', 'getBdaReport'
 ]);
 
 // 编辑期独占命令（运行中禁止）
@@ -52,6 +54,7 @@ const PHASE_RULES = {
   loadSampleScenario: EDITING_PHASES,
   clearAllEntities: EDITING_PHASES,
   stopDuel: LIVE_PHASES,
+  setScenarioSettings: EDITING_PHASES,
 
   // 推演控制（start 在回放态会自动退出回放）
   start: ALL_PHASES,
@@ -62,6 +65,12 @@ const PHASE_RULES = {
   commandMove: LIVE_PHASES,
   commandAttack: LIVE_PHASES,
   commandHold: LIVE_PHASES,
+  setSideRoe: LIVE_PHASES,
+  setUnitRoe: LIVE_PHASES,
+  applyStrikePlan: LIVE_PHASES,
+  planStrike: LIVE_PHASES,
+  getOperationalAssessment: ALL_PHASES,
+  getBdaReport: ALL_PHASES,
   setSmartAI: LIVE_PHASES,
   setAITacticalStyle: LIVE_PHASES,
   setAIAggression: LIVE_PHASES,
@@ -183,6 +192,31 @@ function validateCommand(data, sim) {
       }
       break;
     }
+    case 'setScenarioSettings':
+      if (!data.settings && typeof data !== 'object') return fail('缺少想定设置');
+      break;
+    case 'setSideRoe':
+      if (!['red', 'blue'].includes(data.side)) return fail('阵营必须为 red 或 blue');
+      if (!['free', 'return', 'hold'].includes(data.roe)) return fail('交战规则必须为 free/return/hold');
+      break;
+    case 'setUnitRoe':
+      if (!data.entityId) return fail('缺少 entityId');
+      if (!['free', 'return', 'hold'].includes(data.roe)) return fail('交战规则必须为 free/return/hold');
+      break;
+    case 'getOperationalAssessment':
+    case 'getBdaReport':
+      if (data.side !== undefined && !['red', 'blue'].includes(data.side)) return fail('阵营必须为 red 或 blue');
+      if (data.perspective !== undefined && !['side', 'umpire'].includes(data.perspective)) return fail('视角必须为 side 或 umpire');
+      break;
+    case 'planStrike':
+      if (data.side !== undefined && !['red', 'blue'].includes(data.side)) return fail('阵营必须为 red 或 blue');
+      if (data.perspective !== undefined && !['side', 'umpire'].includes(data.perspective)) return fail('视角必须为 side 或 umpire');
+      if (data.mode !== undefined && !['economical', 'decisive'].includes(data.mode)) return fail('筹划模式必须为 economical 或 decisive');
+      if (data.ammoBudget !== undefined && (!isFiniteNumber(data.ammoBudget) || Number(data.ammoBudget) <= 0)) return fail('弹药预算必须大于 0');
+      break;
+    case 'applyStrikePlan':
+      if (!data.planId && !data.plan && !Array.isArray(data.assignments)) return fail('缺少打击方案（planId/plan/assignments）');
+      break;
     case 'setTerrainPreset':
     case 'applyTemplate': {
       if (data.terrain !== undefined && !TERRAIN_PRESETS.includes(data.terrain)) return fail('未知地形预设');

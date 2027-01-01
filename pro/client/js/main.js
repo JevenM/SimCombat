@@ -90,6 +90,9 @@ class SimCombatApp {
     if (typeof EquipmentPanel !== 'undefined') {
       this.equipmentPanel = new EquipmentPanel(this);
     }
+    this.analysisPanels = null;
+    this.selectedEntityIds = new Set();
+    this._scenarioRulesSig = '';
 
     // 想定模板：blank 从零部署 / skirmish 预设对抗 / airduel 空战对决
     // simMode 保留为兼容别名，但不再是“模式”，只是当前模板的标识
@@ -117,6 +120,9 @@ class SimCombatApp {
     // 绑定事件
     this.bindEvents();
     this.initRLControls();
+    if (typeof AnalysisPanels !== 'undefined') {
+      this.analysisPanels = new AnalysisPanels(this);
+    }
 
     // 核心接缝：新手引导与流程状态（依赖 store 与已绑定的 UI 事件）
     if (typeof WorkflowGuide !== 'undefined') {
@@ -287,12 +293,21 @@ class SimCombatApp {
           combatEvents: data.combatEvents || [],
           duel: data.duel ?? null,
           missiles: data.missiles !== undefined ? data.missiles : (this.state.missiles || []),
-          trails: data.trails !== undefined ? data.trails : (this.state.trails || [])
+          trails: data.trails !== undefined ? data.trails : (this.state.trails || []),
+          environment: data.environment ?? this.state.environment,
+          victory: data.victory ?? this.state.victory,
+          sideRoe: data.sideRoe ?? this.state.sideRoe,
+          seed: data.seed !== undefined ? data.seed : this.state.seed
         };
         if (Number.isFinite(seq)) this._lastDeltaSeq = seq;
         this._applyServerState(merged, phase);
         break;
       }
+      case 'operationalAssessment':
+      case 'strikePlan':
+      case 'bdaReport':
+        this.analysisPanels?.onMessage(data.type, data);
+        break;
       case 'terrain': {
         this.terrain = data.terrain;
         if (data.autoShow) {
@@ -320,6 +335,8 @@ class SimCombatApp {
         this.replay = data.replay;
         this.replayInitialScene = data.initialScene || null;
         this.replayFinalResult = data.finalResult || null;
+        this.replayBdaSnapshots = data.bdaSnapshots || null;
+        this.analysisPanels?.setReplaySnapshots?.(this.replayBdaSnapshots);
         this.startReplay(data.name);
         break;
       case 'replayList':
@@ -534,6 +551,7 @@ class SimCombatApp {
     // 回放期间屏蔽实时状态，避免回放画面被服务端推送覆盖
     if (this.replayActive) return;
     this.state = state;
+    this.syncScenarioRulesFromState();
     this.syncSimulationCenterLock(state.isRunning);
     if ((this.store.get('entities')?.length || 0) !== (state.entities?.length || 0)) {
       this.store.set({ entities: state.entities || [] });
@@ -695,12 +713,160 @@ class SimCombatApp {
   /**
    * 根据推演/回放状态禁用配置与破坏性操作，避免误操作导致状态错乱
    */
+  _esc(v) {
+    return String(v ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  }
+
+  /** 地图右键快捷指挥菜单：固守 / 批量 ROE / 生成打击方案 / 清除选择 */
+  initMapContextMenu() {
+    const mapEl = this.map2d?.map?.getContainer?.();
+    if (!mapEl) return;
+    const menu = document.createElement('div');
+    menu.id = 'mapContextMenu';
+    menu.className = 'map-context-menu';
+    menu.hidden = true;
+    document.body.appendChild(menu);
+    const hide = () => { menu.hidden = true; };
+    document.addEventListener('click', (e) => { if (!menu.contains(e.target)) hide(); });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') hide(); });
+    this.map2d.map.on('contextmenu', (e) => {
+      // 演习区域右键拖拽编辑期间不弹出菜单，避免冲突
+      if (this._areaSelectionHandlers) return;
+      if (e.originalEvent?.preventDefault) e.originalEvent.preventDefault();
+      const ids = this.getSelectedUnitIds();
+      if (ids.length === 0) {
+        hide();
+        return;
+      }
+      const side = this.selectedEntity?.side || (this.viewEntities().find(en => ids.includes(en.id))?.side) || 'red';
+      menu.innerHTML = `
+        <div class="map-context-title">选中 ${ids.length} 个单位</div>
+        <button type="button" data-action="hold">🛡️ 固守原位</button>
+        <button type="button" data-action="roe-free">🔥 自由开火</button>
+        <button type="button" data-action="roe-return">↩️ 遭袭还击</button>
+        <button type="button" data-action="roe-hold">⏸ 停火</button>
+        <button type="button" data-action="plan">🎯 生成打击方案</button>
+        <button type="button" data-action="clear-selection">✖ 清除选择</button>
+      `;
+      const point = e.originalEvent ? { x: e.originalEvent.clientX, y: e.originalEvent.clientY } : { x: 200, y: 200 };
+      menu.style.left = `${Math.min(window.innerWidth - 190, Math.max(8, point.x))}px`;
+      menu.style.top = `${Math.min(window.innerHeight - 230, Math.max(8, point.y))}px`;
+      menu.hidden = false;
+      menu.querySelectorAll('button[data-action]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const action = btn.dataset.action;
+          hide();
+          if (action === 'hold') {
+            ids.forEach(entityId => this.send({ cmd: 'commandHold', entityId }));
+            this.addLog(`已命令 ${ids.length} 个单位固守原位`, 'info');
+          } else if (action.startsWith('roe-')) {
+            const roe = action.slice(4);
+            ids.forEach(entityId => this.send({ cmd: 'setUnitRoe', entityId, roe }));
+            this.addLog(`已设置 ${ids.length} 个单位 ROE 为 ${roe}`, 'info');
+          } else if (action === 'plan') {
+            const planSide = document.getElementById('planSide');
+            const analysisSide = document.getElementById('analysisSide');
+            if (planSide) planSide.value = side;
+            if (analysisSide) analysisSide.value = side;
+            document.getElementById('bdaSide') && (document.getElementById('bdaSide').value = side);
+            this.analysisPanels?.requestPlan();
+          } else if (action === 'clear-selection') {
+            this.selectedEntityIds = new Set();
+            this.selectedEntity = null;
+            document.getElementById('selectedEntity')?.replaceChildren();
+            document.getElementById('selectedEntity').innerHTML = '<p class="no-selection">未选择单位</p>';
+            this.sceneRegistry?.select?.(null);
+          }
+        });
+      });
+    });
+  }
+
+  getSelectedUnitIds() {
+    const ids = [];
+    if (this.selectedEntity && this.selectedEntity.id) ids.push(this.selectedEntity.id);
+    if (this.selectedEntityIds && this.selectedEntityIds.size) {
+      for (const id of this.selectedEntityIds) if (!ids.includes(id)) ids.push(id);
+    }
+    return ids;
+  }
+
+  /** 绑定「推演规则」编辑控件（seed/气象/时段/胜负条件/ROE） */
+  initScenarioRulesControls() {
+    document.getElementById('btnApplyScenarioSettings')?.addEventListener('click', () => {
+      const seedRaw = document.getElementById('scenarioSeed')?.value;
+      const weather = document.getElementById('scenarioWeather')?.value || 'clear';
+      const timeOfDay = document.getElementById('scenarioTimeOfDay')?.value || 'day';
+      const mode = document.getElementById('scenarioVictoryMode')?.value || 'annihilation';
+      const timeLimitSec = Number(document.getElementById('scenarioTimeLimit')?.value) || 120;
+      const valueThreshold = Number(document.getElementById('scenarioValueThreshold')?.value) || 0.35;
+      const red = document.getElementById('scenarioRoeRed')?.value || 'free';
+      const blue = document.getElementById('scenarioRoeBlue')?.value || 'free';
+      this.send({
+        cmd: 'setScenarioSettings',
+        settings: {
+          seed: seedRaw === '' || seedRaw === null || seedRaw === undefined ? null : Number(seedRaw),
+          environment: { weather, timeOfDay },
+          victory: { mode, timeLimitSec, valueThreshold },
+          roe: { red, blue }
+        }
+      });
+      this.addLog(`已上报推演规则：气象 ${weather}/${timeOfDay}，胜负 ${mode}，ROE 红=${red} 蓝=${blue}`, 'info');
+    });
+  }
+
+  /** 从服务端状态同步规则控件（避免每 tick 覆盖用户正在编辑的控件） */
+  syncScenarioRulesFromState() {
+    const state = this.state;
+    if (!state) return;
+    const env = state.environment || {};
+    const victory = state.victory || {};
+    const roe = state.sideRoe || {};
+    const sig = JSON.stringify([state.seed ?? null, env.weather, env.timeOfDay, victory.mode, victory.timeLimitSec, victory.valueThreshold, roe.red, roe.blue]);
+    if (sig === this._scenarioRulesSig) return;
+    this._scenarioRulesSig = sig;
+    const setVal = (id, val) => {
+      const el = document.getElementById(id);
+      if (!el || document.activeElement === el) return;
+      if (val !== undefined && val !== null) el.value = val;
+    };
+    setVal('scenarioSeed', state.seed ?? '');
+    setVal('scenarioWeather', env.weather || 'clear');
+    setVal('scenarioTimeOfDay', env.timeOfDay || 'day');
+    setVal('scenarioVictoryMode', victory.mode || 'annihilation');
+    setVal('scenarioTimeLimit', victory.timeLimitSec ?? 120);
+    setVal('scenarioValueThreshold', victory.valueThreshold ?? 0.35);
+    setVal('scenarioRoeRed', roe.red || 'free');
+    setVal('scenarioRoeBlue', roe.blue || 'free');
+  }
+
+  /** 毁伤评估时间线跳转：按 stepCount 定位最近回放帧 */
+  jumpToReplayStep(step) {
+    if (!this.replayActive || !Array.isArray(this.replay) || this.replay.length === 0) return false;
+    let bestIdx = 0;
+    let bestDiff = Infinity;
+    for (let i = 0; i < this.replay.length; i++) {
+      const diff = Math.abs(Number(this.replay[i].stepCount ?? this.replay[i].time ?? 0) - step);
+      if (diff < bestDiff) { bestDiff = diff; bestIdx = i; }
+    }
+    try {
+      this.replayController?.pause?.();
+    } catch (err) { /* ignore */ }
+    this.replayPlaying = false;
+    this.replayIndex = bestIdx;
+    this.updateReplayFrame();
+    return true;
+  }
+
   updateControlsByState(isRunning, isReplay) {
     const locked = !!(isRunning || isReplay);
     const configIds = [
       'btnReset', 'btnClearAll', 'btnSetArea', 'btnMoveArea', 'btnResetArea',
       'btnDeleteArea', 'editorMode', 'unitType', 'scenarioTemplate', 'btnReloadTemplate', 'btnLoad',
-      'btnSaveScenario', 'btnSaveReplay', 'btnLoadReplay', 'btnApplyTerrain'
+      'btnSaveScenario', 'btnSaveReplay', 'btnLoadReplay', 'btnApplyTerrain',
+      'scenarioSeed', 'scenarioWeather', 'scenarioTimeOfDay', 'scenarioVictoryMode',
+      'scenarioTimeLimit', 'scenarioValueThreshold', 'scenarioRoeRed', 'scenarioRoeBlue',
+      'btnApplyScenarioSettings'
     ];
     for (const id of configIds) {
       const el = document.getElementById(id);
@@ -844,6 +1010,7 @@ class SimCombatApp {
           <p class="result-modal-tip">回放已自动归档，可随时在底部回放条回看。是否立即查看本次回放？</p>
           <div class="result-modal-actions">
             <button id="btnSaveEndReplay" class="btn btn-primary">🎬 查看回放</button>
+            <button id="btnEndBda" class="btn btn-secondary">🩺 毁伤评估</button>
             <button id="btnKeepBattlefield" class="btn btn-secondary">🗺️ 留在战场</button>
             <button id="btnSkipEndReplay" class="btn btn-secondary">🧹 清理场景</button>
           </div>
@@ -867,6 +1034,15 @@ class SimCombatApp {
     modal.querySelector('#btnSaveEndReplay')?.addEventListener('click', () => {
       close();
       this.viewEndReplay();
+    });
+
+    // 毁伤评估：关闭弹窗并请求 BDA 报告，在地图显示毁伤标记
+    modal.querySelector('#btnEndBda')?.addEventListener('click', () => {
+      close();
+      this.analysisPanels?.requestBda();
+      const toggle = document.getElementById('bdaOverlayToggle');
+      if (toggle && !toggle.checked) toggle.checked = true;
+      this.addLog('已请求战后毁伤评估报告，可在右侧「战后毁伤评估」模块查看与导出', 'info');
     });
 
     // 留在战场：只关闭弹窗并恢复/保留最终态势，不清理任何实体
@@ -957,6 +1133,7 @@ class SimCombatApp {
     if (this.view3d) {
       this.view3d.clearEffects();
     }
+    this.analysisPanels?.clearOverlays?.();
 
     // 将编辑器模式改为仅查看
     this.editorMode = 'view';
@@ -1364,6 +1541,10 @@ class SimCombatApp {
 
     // 保存想定的唯一绑定在 initScenarioEditor() 中注册
 
+    // 想定规则设置（seed/环境/胜负条件/ROE）
+    this.initScenarioRulesControls();
+    this.initMapContextMenu();
+
     // 回放管理
     this.initReplayManager();
 
@@ -1525,7 +1706,18 @@ class SimCombatApp {
     }
   }
 
-  onEntityClick(entity) {
+  onEntityClick(entity, evt = null) {
+    // Shift/Ctrl 多选：用于批量固守/ROE/方案范围参考；普通点击保持单选
+    if (!this.selectedEntityIds) this.selectedEntityIds = new Set();
+    if (evt && (evt.shiftKey || evt.ctrlKey || evt.metaKey)) {
+      if (this.selectedEntityIds.has(entity.id)) this.selectedEntityIds.delete(entity.id);
+      else this.selectedEntityIds.add(entity.id);
+    } else {
+      this.selectedEntityIds = new Set([entity.id]);
+    }
+    if (this.selectedEntityIds.size > 1) {
+      this.addLog(`已选择 ${this.selectedEntityIds.size} 个单位（右键可批量固守/设置 ROE）`, 'info');
+    }
     this.selectedEntity = entity;
 
     // 同步右侧「单位实时状态」面板：跟随被点击单位的阵营，并更新下拉选中项
@@ -1807,10 +1999,15 @@ class SimCombatApp {
             <div style="color: #8b949e; font-size: 12px;">蓝军输出</div>
           </div>
         </div>
-        <button id="replayResultCloseBtn" style="background: ${winner === 'red' ? '#ff4444' : winner === 'blue' ? '#4488ff' : '#666'};
-                color: white; border: none; padding: 10px 30px; border-radius: 6px; cursor: pointer; font-size: 14px;">
-          确定
-        </button>
+        <div style="display:flex; gap:8px; justify-content:center;">
+          <button id="replayResultBdaBtn" style="background:#30363d; color:#f0f6fc; border:1px solid #6e7681; padding:10px 22px; border-radius:6px; cursor:pointer; font-size:14px;">
+            📊 毁伤评估
+          </button>
+          <button id="replayResultCloseBtn" style="background: ${winner === 'red' ? '#ff4444' : winner === 'blue' ? '#4488ff' : '#666'};
+                  color: white; border: none; padding: 10px 30px; border-radius: 6px; cursor: pointer; font-size: 14px;">
+            确定
+          </button>
+        </div>
       </div>
       <div id="replayResultOverlay" style="position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.5); z-index: 9999;"></div>
     `;
@@ -1826,6 +2023,14 @@ class SimCombatApp {
       this.clearSceneAfterReplay();
       // 移除弹窗
       document.getElementById('replayResultModal')?.remove();
+    });
+    // 回放结束入口：读取回放快照并在地图/面板展示毁伤评估
+    document.getElementById('replayResultBdaBtn')?.addEventListener('click', () => {
+      document.getElementById('replayResultModal')?.remove();
+      const toggle = document.getElementById('bdaOverlayToggle');
+      if (toggle && !toggle.checked) toggle.checked = true;
+      this.analysisPanels?.requestBda();
+      this.addLog('已打开回放毁伤评估（基于回放快照）', 'info');
     });
 
     // 点击背景也关闭并清理
@@ -2031,6 +2236,10 @@ class SimCombatApp {
           <div class="metric wide"><span class="metric-label">位置</span><span class="metric-value">(${Math.round(entity.x)}, ${Math.round(entity.y)})</span></div>
           <div class="metric"><span class="metric-label">火力</span><span class="metric-value">射程 ${entity.range || '-'}m · 伤害 ${entity.damage || '-'}</span></div>
           <div class="metric"><span class="metric-label">侦察</span><span class="metric-value" style="color:${entity.detectedContacts > 0 ? '#ff6b6b' : '#888'};">视野 ${entity.vision || '-'}m · ${targetInfo}</span></div>
+          <div class="metric"><span class="metric-label">弹药</span><span class="metric-value">${entity.ammo !== undefined ? `${entity.ammo}/${entity.ammoMax ?? '-'}` : '-'}${entity.weapon?.name ? ` · ${this._esc(entity.weapon.name)}` : ''}</span></div>
+          <div class="metric"><span class="metric-label">交战规则</span><span class="metric-value">${entity.roe === 'hold' ? '停火' : entity.roe === 'return' ? '遭袭还击' : '自由开火'}</span></div>
+          <div class="metric"><span class="metric-label">毁伤/压制</span><span class="metric-value">${this._esc(entity.damageState || 'intact')} · 压制 ${Math.round((entity.suppression || 0) * 100)}% · 效能 ${Math.round((entity.effectiveness ?? 1) * 100)}%</span></div>
+          ${entity.assignedTarget ? `<div class="metric wide"><span class="metric-label">分配目标</span><span class="metric-value">${this._esc(entity.assignedTarget)}</span></div>` : ''}
         </div>
         ${party ? `
         <div class="entity-party">
@@ -2994,6 +3203,7 @@ class SimCombatApp {
     // 攻击动画与 3D 特效
     if (this.attackAnimations) this.attackAnimations.clearAll();
     if (this.view3d) this.view3d.clearEffects();
+    this.analysisPanels?.clearOverlays?.();
 
     // 地图：单位标记、射程/视野/雷达圈、路径、空战航迹与导弹
     if (this.map2d) this.map2d.clear();
@@ -3049,6 +3259,7 @@ class SimCombatApp {
     }
     this.map2d?.clear();
     if (this.view3d) this.view3d.clearEffects();
+    this.analysisPanels?.clearOverlays?.();
 
     this.replay = null;
     this.replayActive = false;
@@ -3079,16 +3290,23 @@ class SimCombatApp {
   // 保存想定
   saveScenario() {
     const scenario = {
+      version: 2,
       name: '自定义想定',
       description: '用户自定义兵力部署',
       createdAt: new Date().toISOString(),
+      seed: this.state?.seed ?? null,
+      environment: this.state?.environment || null,
+      victory: this.state?.victory || null,
+      roe: this.state?.sideRoe || null,
       entities: this.state?.entities.map(e => ({
         side: e.side,
         equipmentType: e.equipmentType,
         x: e.x,
         y: e.y,
         z: e.z || 0,
-        aiType: e.aiType || 'combat'
+        aiType: e.aiType || 'combat',
+        roe: e.roe || undefined,
+        ammo: e.ammoMax ?? e.ammo
       })) || []
     };
 

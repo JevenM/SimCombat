@@ -8,8 +8,9 @@ const terrain = require('./handlers/terrain');
 const ai = require('./handlers/ai');
 const duel = require('./handlers/duel');
 const replay = require('./handlers/replay');
+const planning = require('./handlers/planning');
 
-const HANDLERS = [control, entity, terrain, ai, duel, replay];
+const HANDLERS = [control, entity, terrain, ai, duel, replay, planning];
 
 function dispatch(ctx, data) {
   for (const handler of HANDLERS) {

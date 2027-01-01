@@ -312,32 +312,48 @@ class AttackTarget extends BTNode {
     if (targetHp.hp <= 0) return NodeStatus.FAILURE;
     const entityTf = world ? world.getTransform(entity) : entity;
     const targetTf = world ? world.getTransform(target) : target;
-
     const dist = Math.hypot(targetTf.x - entityTf.x, targetTf.y - entityTf.y);
-
-    // 检查射程
-    if (dist > (entity.range || 100)) {
-      return NodeStatus.FAILURE; // 目标超出射程
-    }
-
-    // 检查视线
+    if (dist > (entity.range || 100)) return NodeStatus.FAILURE;
     if (blackboard.terrain && !blackboard.terrain.hasLineOfSight(
       entityTf.x, entityTf.y, targetTf.x, targetTf.y, entity.height || 2, target.height || 2
     )) {
-      return NodeStatus.FAILURE; // 无视线
+      return NodeStatus.FAILURE;
     }
 
-    // 攻击冷却
+    // 优先走统一 CombatResolver（与 AI/筹划/ BDA 同一口径）
+    const resolver = blackboard.combatResolver;
+    if (resolver) {
+      const result = resolver.resolveDirectFire(entity, target, dt);
+      if (!result) return NodeStatus.RUNNING;
+      this.cooldown = 1 / Math.max(0.01, entity.fireRate || 1);
+      if (typeof blackboard.onAttack === 'function') {
+        blackboard.onAttack(entity, target, result);
+      } else {
+        blackboard.combatEvents = blackboard.combatEvents || [];
+        blackboard.combatEvents.push({
+          time: blackboard.time,
+          type: 'direct_fire',
+          attacker: entity.id,
+          target: target.id,
+          damage: result.damage,
+          hit: result.hit,
+          distance: result.distance,
+          ...result
+        });
+      }
+      return result.hit ? NodeStatus.SUCCESS : NodeStatus.RUNNING;
+    }
+
+    // 兼容旧测试/独立行为树：延迟冷却 + 简易裁决
     this.cooldown -= dt;
     if (this.cooldown > 0) return NodeStatus.RUNNING;
-
-    // 执行攻击
-    const hitProb = (entity.accuracy || 0.7) * (1 - (target.evasion || 0));
+    const hitProb = Math.max(0.01, Math.min(0.98,
+      (entity.accuracy || 0.7) * (1 - (target.evasion || 0)) *
+      (1 - Math.max(0, Math.min(1, Number(entity.suppression) || 0)) * 0.35)
+    ));
     if (Math.random() < hitProb) {
       const damage = (entity.damage || 10) * (0.8 + Math.random() * 0.4);
-      targetHp.hp -= damage;
-
-      // 记录攻击事件
+      targetHp.hp = Math.max(0, targetHp.hp - damage);
       blackboard.combatEvents = blackboard.combatEvents || [];
       blackboard.combatEvents.push({
         time: blackboard.time,
@@ -347,7 +363,6 @@ class AttackTarget extends BTNode {
         hit: true
       });
     }
-
     this.cooldown = 1 / (entity.fireRate || 1);
     return NodeStatus.RUNNING;
   }

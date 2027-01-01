@@ -5,7 +5,7 @@
 | 检查项 | 命令 | 结果 |
 |---|---|---|
 | 服务端/客户端 JS 语法 | `node --check`（server.js、Simulation.js、StateBroadcaster.js、ecs/World.js、main.js、Map2D.js、View3D.js、TerrainStyler.js、SceneAdapter.js、SceneRegistry.js、ModelLibrary.js、CoordinateMath.js） | 通过 |
-| 命令校验测试 | `npm test`（server） | 通过：73/73（含阶段状态机、回放门禁、finished 阶段查看回放、applyTemplate、差分广播、广播降频调度与事件累积、模型 LOD 与描述符归一化、装备视觉资产校验、地形样式与等高线、开放 DEM 实景地形离线加载、五种程序化预设地貌组合与高程范围、高分辨率连续地形细分/微起伏/着色、地形图例/高程采样与瓦片缩放投影一致性、单位点击弹窗与 2D 血条、ECS 组件与全系统迁移、空战/智能AI/行为树/BFMTrainer 测试、态势面板与模块布局约束） |
+| 命令校验测试 | `npm test`（server） | 通过：82/82（含阶段状态机、回放门禁、finished 阶段查看回放、applyTemplate、差分广播、广播降频调度与事件累积、统一交战裁决/确定性随机/弹药/ROE/环境、想定规则 v2/胜负条件、评估/打击筹划/BDA/命令门禁、模型 LOD 与描述符归一化、装备视觉资产校验、地形样式与等高线、开放 DEM 实景地形离线加载、五种程序化预设地貌组合与高程范围、高分辨率连续地形、地形图例/采样与瓦片投影一致性、单位点击弹窗与 2D 血条、ECS 组件与全系统迁移、空战/智能AI/行为树/BFMTrainer 测试、回放三视角 BDA 快照、态势面板与模块布局约束） |
 | 事件生命周期测试 | `npm test`（server） | 通过：战斗事件 id 稳定且递增 |
 | 原位重置测试 | `npm test`（server） | 通过：重置保留实体数量与位置 |
 | `/shared` 静态资源 | Express 临时实例请求 `/shared/CoordinateMath.js` | 通过：HTTP 200，`application/javascript` |
@@ -21,6 +21,7 @@
 | 弹窗宽度 / 合并定位 / 击毁标记 / 3D 移动速度验证 | 无头 Edge：3D 中点选单位打开 2D 弹窗 → 切回 2D 测宽度 → 删除视角跳转面板并测试红蓝按钮定位跟随/取消 → 3D 模拟击毁 → 以 18m/500ms 驱动单位测量远/近景视觉速度 | 通过：隐藏时弹窗内联宽度 51px，切回 2D 后自动重算为 179px 且 scrollWidth=clientWidth 无溢出；模块仅剩 unit-status/battle-stats/live-situation/conclusion/logs，红/蓝按钮点击后分别定位跟随并显示“取消跟随”，再点恢复正常标签且保留当前阵营；3D 击毁显示红叉+“已击毁”（缩放 120、居模上方）、血条隐藏、模型透明度 0.55，恢复存活后全部还原；远景 2500 距离视觉/逻辑位移比 2.32（逻辑 54、视觉 125.4、前导 65.6m），近景 108 距离比值 1.00、前导 1.2m；控制台无错误 |
 | 推演结束弹窗三按钮验证 | 无头 Edge：快速歼灭自然结束 →「留在战场」（先人为清空 2D 图层验证恢复）→ 重新结束点「查看回放」并退出回放 → 重新结束点「清理场景」 | 通过：留在战场后弹窗关闭、仅发送 getState、实体 2/2 保留且被清空的 2D 标记 2 个自动恢复、3D 实体 2、replayActive=false；查看回放进入回放（replayActive=true、transport 可见、无阶段门禁报错），退出回放后 replayActive=false、state/2D/3D 实体均恢复为 2、phase=finished；清理场景后 state/map2d/3D 实体均为 0、无标记、选中清空、面板恢复默认提示；控制台无错误 |
 | 开放地形与 CC0 纹理验证 | 无头 Edge：应用「实景地形 · 北京西山」→ 检查地形类型/高程与图例 → 放大 2D 看地表纹理 → 切 3D 等纹理加载并截图总览/近景 | 通过：200×200 栅格高程 2.5–300m，类型占比 平原61%/森林24%/城镇4%/山地7%/水域3%/沼泽1%，图例同步；2D 七类 32×32 图案全部生成；3D `TerrainTextures.loaded=true`、细节图 256×256、法线贴图已绑定 `MeshStandardMaterial`（normalScale 0.7/0.7）、地形顶点 40000；无控制台错误、无失败请求 |
+| 打击闭环 MVP 端到端验证 | 无头 Edge：想定规则设置（seed/fog/dusk/限时/蓝方hold）→ 红方评估 → 经济/决胜方案 → 应用方案/开火扣弹 → BDA 报告/叠层/裁判视角 | 通过：规则同步 seed=2027/fog/dusk/限时90s/蓝方hold；评估显示红方有效战力310、2 个敌方接触、威胁排序与计算依据；经济方案 yalps optimal 覆盖2目标共64发、决胜模式集中火力、应用后射手 assignedTarget 生效；开火统计红方2发1中1杀、e1 弹药 40→38、BDA 红方视角 e4 destroyed 置信度96.6%、e3 intact 置信度96.9%并建议再打击、效率2发/杀；地图标绘2层可见；控制台无错误 |
 | 连续地形与平滑晕渲验证 | 无头 Edge：实景地形 → 2D 放大看连续晕渲/等高线 → 3D 看细分网格/等高线/样式切换并截图 | 通过：2D `_terrainSmoothCache` 细分 399×399 且覆盖层正常，截图无方格平涂、分类边界柔和并有山体阴影/50m 等高线；3D 为 `BufferGeometry` 159,201 顶点 / 316,808 三角形（Uint32 索引、平滑法线/UV/顶点色、MeshStandardMaterial + CC0 纹理），细分地形 399×399；等高线 8,477 段；elevation/slope/type 三种着色切换正常；控制台无错误 |
 | 五种程序化预设升级验证 | 无头 Edge：依次应用 mixed/plain/mountain/urban/desert，2D 放大截图 + 3D 总览截图并检查地貌占比/细分网格/纹理 | 通过：mixed 平原45%/森林35%/山地9%/城镇3%/水域3%/沙地2%/沼泽2%；plain 平原69%/森林27%/城镇3%/水域1%；mountain 山地48%/森林40%/平原8%/水域2%；urban 城镇36%/平原46%/森林14%/水域3%；desert 沙漠71%/山地13%/森林2%/城镇1%/水域1%；五者均具备 159,201 顶点连续地形、CC0 纹理、平滑 2D 晕渲且无控制台错误；2D 道路/河流/边界清晰，3D 山脊/河谷/城市环路都在视觉上明显区分 |
 | ECS 收尾 WebSocket 冒烟 | 临时服务端依次执行 `startDuel`（2.2s）→ `stopDuel` → `loadSampleScenario` → `start`（1.8s）→ `stop` | 通过：空战对决返回 8 条态势更新且双方 hp/高度/航向为有限数值；智能 AI 示例场景状态更新 `seq` 严格递增，实体坐标/血量无 NaN |

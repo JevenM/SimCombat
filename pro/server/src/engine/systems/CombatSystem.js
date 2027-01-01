@@ -3,13 +3,16 @@
  * 包含：直接射击、间瞄射击、导弹制导、电子战、航炮（空战）
  */
 const { isAirEntity } = require('../../data/equipment/Database');
+const CombatResolver = require('../combat/CombatResolver');
 const { angleDiff } = require('./FlightModel');
 
 class CombatSystem {
-  constructor(terrain, world = null) {
+  constructor(terrain, world = null, resolver = null) {
     this.terrain = terrain;
     this.world = world;
+    this.resolver = resolver || new CombatResolver(terrain, world);
     this.combatLog = [];
+    this.getEntities = null;
   }
 
   _transform(entity) {
@@ -20,189 +23,38 @@ class CombatSystem {
     return this.world ? this.world.getHealth(entity) : entity;
   }
 
-  // 视距攻击（直接射击）
+  // 视距攻击（直接射击）：统一走 CombatResolver
   resolveDirectFire(attacker, target, dt) {
-    const attackerTf = this._transform(attacker);
-    const targetTf = this._transform(target);
-    const attackerHp = this._health(attacker);
-    const targetHp = this._health(target);
-    if (targetHp.hp <= 0 || attackerHp.hp <= 0) return null;
-
-    const dist = Math.hypot(targetTf.x - attackerTf.x, targetTf.y - attackerTf.y);
-    if (dist > attacker.range) return null;
-
-    // 检查视线
-    const los = this.terrain.hasLineOfSight(
-      attackerTf.x, attackerTf.y, targetTf.x, targetTf.y,
-      attacker.height, target.height
-    );
-    if (!los) return null;
-
-    // 攻击冷却检查
-    if (attacker.fireCooldown > 0) {
-      attacker.fireCooldown -= dt;
-      return null;
-    }
-
-    // 视线因子
-    const visFactor = this.terrain.getVisibilityFactor(attackerTf.x, attackerTf.y, targetTf.x, targetTf.y);
-
-    // 射程衰减
-    const rangeFactor = Math.max(0.3, 1 - (dist / attacker.range) * 0.5);
-
-    // 命中率计算
-    let hitProb = attacker.accuracy *
-                  rangeFactor *
-                  visFactor *
-                  (1 - (target.evasion || 0));
-
-    // 地形隐蔽
-    const targetTerrain = this.terrain.getTerrainParams(targetTf.x, targetTf.y);
-    hitProb *= (1 - targetTerrain.cover * 0.5);
-
-    // 机动类型对命中影响
-    if (isAirEntity(target)) {
-      hitProb *= 0.7; // 飞行目标难命中
-    }
-
-    // 护甲减伤
-    const armorPenetration = Math.random();
-    const penetrated = armorPenetration > (target.armor || 0);
-
-    // 执行攻击
-    attacker.fireCooldown = 1 / (attacker.fireRate || 1);
-
-    const hit = Math.random() < hitProb;
-    let damage = 0;
-
-    if (hit && penetrated) {
-      damage = attacker.damage * (0.8 + Math.random() * 0.4);
-      targetHp.hp -= damage;
-      if (targetHp.hp < 0) targetHp.hp = 0;
-    }
-
-    const result = {
-      time: Date.now(),
-      type: 'direct',
-      attacker: attacker.id,
-      target: target.id,
-      distance: dist,
-      hit,
-      damage,
-      penetrated,
-      hitProb
-    };
-
-    this.combatLog.push(result);
+    const result = this.resolver.resolveDirectFire(attacker, target, dt);
+    if (result) this.combatLog.push(result);
     return result;
   }
 
   /**
-   * 航炮射击解算（空战对决专用）
-   * 只有当目标落入射击锥 coneDeg 且位于射程内才形成有效射击；
-   * 距离、偏角与目标机动状态共同决定命中概率
-   * @param {Object} attacker - 攻击机
-   * @param {Object} target - 目标机
-   * @param {number} damageScale - 伤害缩放（拉长格斗节奏）
-   * @returns {Object|null} { distance, ataDeg, hit, damage, hitProb }
+   * 航炮射击解算（空战对决专用）：统一走 CombatResolver
    */
   resolveCannon(attacker, target, damageScale = 1) {
     if (!attacker.airCombat || !target) return null;
-    const attackerTf = this._transform(attacker);
-    const targetTf = this._transform(target);
-    const attackerHp = this._health(attacker);
-    const targetHp = this._health(target);
-    if (targetHp.hp <= 0 || attackerHp.hp <= 0) return null;
-
-    const spec = attacker.airCombat.cannon || { range: 1000, coneDeg: 10, damage: 60, fireRate: 5, accuracy: 0.7 };
-    if (attacker.fireCooldown > 0) return null;
-
-    const dist = Math.hypot(targetTf.x - attackerTf.x, targetTf.y - attackerTf.y);
-    if (dist > spec.range) return null;
-
-    // 机头指向与瞄准线的夹角（ATA）
-    const bearing = Math.atan2(targetTf.y - attackerTf.y, targetTf.x - attackerTf.x) * 180 / Math.PI;
-    const ataDeg = Math.abs(angleDiff(attackerTf.heading, bearing));
-    if (ataDeg > spec.coneDeg) return null;
-
-    // 高度差过大也难以构成有效射击
-    const altGap = Math.abs((targetTf.z || 0) - (attackerTf.z || 0));
-    if (altGap > 1200) return null;
-
-    attacker.fireCooldown = 1 / (spec.fireRate || 5);
-
-    const rangeFactor = Math.max(0.2, 1 - (dist / spec.range) * 0.55);
-    const angleFactor = Math.max(0.1, 1 - (ataDeg / spec.coneDeg) * 0.7);
-    const evasionFactor = 1 - (target.evasion || 0) * 0.5;
-    const maneuverFactor = target.status === 'evading' ? 0.55 : 1;
-    const hitProb = Math.max(0.02, Math.min(0.95,
-      (spec.accuracy || 0.7) * rangeFactor * angleFactor * evasionFactor * maneuverFactor));
-
-    const hit = Math.random() < hitProb;
-    let damage = 0;
-
-    if (hit) {
-      let dmg = spec.damage * damageScale * (0.8 + Math.random() * 0.4);
-      if (Math.random() < 0.12) dmg *= 1.8; // 关键部位命中
-      damage = dmg;
-      targetHp.hp = Math.max(0, targetHp.hp - damage);
-      if (targetHp.hp <= 0) target.status = 'destroyed';
-    }
-
-    this.combatLog.push({
-      time: Date.now(),
-      type: 'cannon',
-      attacker: attacker.id,
-      target: target.id,
-      distance: dist,
-      ataDeg,
-      hit,
-      damage,
-      hitProb
-    });
-
+    const result = this.resolver.resolveCannon(attacker, target, damageScale);
+    if (!result) return null;
+    this.combatLog.push(result);
     return {
-      distance: Math.round(dist),
-      ataDeg: Math.round(ataDeg * 10) / 10,
-      hit,
-      damage,
-      hitProb: Math.round(hitProb * 1000) / 1000
+      distance: result.distance,
+      ataDeg: result.ataDeg,
+      hit: result.hit,
+      damage: result.damage,
+      hitProb: result.hitProb,
+      ammoBefore: result.ammoBefore,
+      ammoAfter: result.ammoAfter,
+      targetStateAfter: result.targetStateAfter
     };
   }
 
-  // 间瞄攻击（火炮、导弹）
+  // 间瞄攻击（火炮）：统一走 CombatResolver（含 CEP 散布与真实溅射伤害）
   resolveIndirectFire(attacker, targetPos, dt) {
-    const attackerHp = this._health(attacker);
-    const attackerTf = this._transform(attacker);
-    if (attackerHp.hp <= 0 || !attacker.indirect) return null;
-
-    const dist = Math.hypot(targetPos.x - attackerTf.x, targetPos.y - attackerTf.y);
-    if (dist > attacker.range) return null;
-
-    if (attacker.fireCooldown > 0) {
-      attacker.fireCooldown -= dt;
-      return null;
-    }
-
-    attacker.fireCooldown = 1 / (attacker.fireRate || 0.1);
-
-    // 计算落点散布（CEP）
-    const cep = dist * 0.05; // 5% 射程误差
-    const hitX = targetPos.x + (Math.random() - 0.5) * cep * 2;
-    const hitY = targetPos.y + (Math.random() - 0.5) * cep * 2;
-
-    // 查找落点附近所有单位
-    const affectedRadius = 30; // 杀伤半径
-
-    const result = {
-      time: Date.now(),
-      type: 'indirect',
-      attacker: attacker.id,
-      targetPos,
-      hitPos: { x: hitX, y: hitY },
-      hits: []
-    };
-
+    const entities = typeof this.getEntities === 'function' ? this.getEntities() : null;
+    const result = this.resolver.resolveIndirectFire(attacker, targetPos, dt, entities);
+    if (result) this.combatLog.push(result);
     return result;
   }
 

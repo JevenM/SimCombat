@@ -29,6 +29,18 @@ function handle(ctx, data) {
           winner: lastFrame.stats?.winner,
           endReason: lastFrame.stats?.endReason
         },
+        scenarioMeta: {
+          seed: sim.seed ?? null,
+          environment: sim.environment || null,
+          victory: sim.victory || null,
+          roe: sim.sideRoe || null,
+          initialForceValues: sim.initialForceValues || null
+        },
+        bdaSnapshots: sim.bda ? {
+          red: sim.bda.getReport(sim, { side: 'red', perspective: 'side' }),
+          blue: sim.bda.getReport(sim, { side: 'blue', perspective: 'side' }),
+          umpire: sim.bda.getReport(sim, { side: 'red', perspective: 'umpire' })
+        } : null,
         replay: [...sim.replay],
         stats: { ...sim.stats },
         entities: sim.entities.map(e => ({
@@ -88,7 +100,9 @@ function handle(ctx, data) {
         name: replayData.name,
         savedAt: replayData.savedAt,
         initialScene: replayData.initialScene || null,
-        finalResult: replayData.finalResult || null
+        finalResult: replayData.finalResult || null,
+        scenarioMeta: replayData.scenarioMeta || null,
+        bdaSnapshots: replayData.bdaSnapshots || (replayData.bdaSnapshot ? { red: replayData.bdaSnapshot, blue: replayData.bdaSnapshot, umpire: replayData.bdaSnapshot } : null)
       });
       return { ok: true, silent: true };
     }
@@ -125,6 +139,17 @@ function handle(ctx, data) {
           stats: sim.stats,
           winner: sim.stats?.winner,
           endReason: sim.stats?.endReason
+        } : null,
+        scenarioMeta: {
+          seed: sim.seed ?? null,
+          environment: sim.environment || null,
+          victory: sim.victory || null,
+          roe: sim.sideRoe || null
+        },
+        bdaSnapshots: sim.bda ? {
+          red: sim.bda.getReport(sim, { side: 'red', perspective: 'side' }),
+          blue: sim.bda.getReport(sim, { side: 'blue', perspective: 'side' }),
+          umpire: sim.bda.getReport(sim, { side: 'red', perspective: 'umpire' })
         } : null
       });
       return { ok: true, silent: true };

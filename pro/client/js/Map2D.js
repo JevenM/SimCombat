@@ -1301,7 +1301,7 @@ class Map2D {
         if (window.app?.editorMode === 'remove') {
           window.app.removeEntityById(latest.id);
         } else {
-          this.onEntityClick?.(latest);
+          this.onEntityClick?.(latest, e?.originalEvent || null);
         }
       });
 

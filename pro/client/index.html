@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>SimCombat Pro - 军事仿真推演系统</title>
-  <link rel="stylesheet" href="css/style.css?v=31">
+  <link rel="stylesheet" href="css/style.css?v=35">
   <!-- Leaflet CSS（本地 vendor，离线可用） -->
   <link rel="stylesheet" href="vendor/leaflet.css" />
   <!-- Three.js（本地 vendor，离线可用） -->
   <script src="vendor/three.min.js"></script>
-  <script src="vendor/GLTFLoader.js?v=31"></script>
+  <script src="vendor/GLTFLoader.js?v=35"></script>
 </head>
 <body>
   <!-- ====== 顶部栏：全局共用的推演控制 / 视图切换 / 想定文件操作 / 运行状态 ====== -->
@@ -176,6 +176,55 @@
             <div class="editor-hint" id="editorHint">
               💡 选择"添加红军/蓝军"后点击地图放置单位
             </div>
+          </section>
+
+          <section class="panel-section" id="scenarioRulesSection">
+            <h3>⚙️ 推演规则</h3>
+            <div class="setting-row">
+              <label>随机种子:</label>
+              <input id="scenarioSeed" type="number" placeholder="留空=随机" style="width:110px" title="设置后推演与战斗随机可复现">
+              <label>气象:</label>
+              <select id="scenarioWeather">
+                <option value="clear">晴</option>
+                <option value="rain">雨</option>
+                <option value="fog">雾</option>
+                <option value="snow">雪</option>
+              </select>
+              <label>时段:</label>
+              <select id="scenarioTimeOfDay">
+                <option value="day">白天</option>
+                <option value="dusk">黄昏</option>
+                <option value="night">夜间</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <label>胜负条件:</label>
+              <select id="scenarioVictoryMode">
+                <option value="annihilation">全歼</option>
+                <option value="timeLimit">限时按战力裁定</option>
+                <option value="attritionValue">有效战力阈值</option>
+              </select>
+              <label>时限(s):</label>
+              <input id="scenarioTimeLimit" type="number" min="10" max="86400" value="120" style="width:70px">
+              <label>阈值:</label>
+              <input id="scenarioValueThreshold" type="number" min="0.05" max="1" step="0.05" value="0.35" style="width:58px">
+            </div>
+            <div class="setting-row">
+              <label>红方 ROE:</label>
+              <select id="scenarioRoeRed">
+                <option value="free">自由开火</option>
+                <option value="return">遭袭还击</option>
+                <option value="hold">停火</option>
+              </select>
+              <label>蓝方 ROE:</label>
+              <select id="scenarioRoeBlue">
+                <option value="free">自由开火</option>
+                <option value="return">遭袭还击</option>
+                <option value="hold">停火</option>
+              </select>
+            </div>
+            <button id="btnApplyScenarioSettings" class="btn btn-primary btn-small" style="width:100%">应用规则设置</button>
+            <div class="editor-hint">💡 可设置随机种子（可复现）、气象/昼夜对探测与命中的影响、胜负条件与默认交战规则；运行中可在「打击筹划」面板微调 ROE</div>
           </section>
 
           <input type="file" id="fileInput" style="display:none" accept=".json">
@@ -610,6 +659,72 @@
         </div>
       </section>
 
+      <section class="panel-section" data-module-id="assessment">
+        <h3>📊 战场评估</h3>
+        <div class="analysis-controls">
+          <select id="analysisSide" class="analysis-select" title="评估阵营">
+            <option value="red">🔴 红方</option>
+            <option value="blue">🔵 蓝方</option>
+          </select>
+          <select id="analysisPerspective" class="analysis-select" title="情报视角">
+            <option value="side" selected>本方情报视角</option>
+            <option value="umpire">裁判全知视角</option>
+          </select>
+          <button id="btnRefreshAssessment" class="btn btn-secondary btn-small">刷新评估</button>
+        </div>
+        <div id="assessmentStatus" class="analysis-status">点击「刷新评估」基于本方探测获取态势与威胁排序</div>
+        <div id="assessmentContent" class="analysis-content"></div>
+      </section>
+
+      <section class="panel-section" data-module-id="strike-plan">
+        <h3>🎯 打击筹划</h3>
+        <div class="analysis-controls">
+          <select id="planSide" class="analysis-select">
+            <option value="red">🔴 红方</option>
+            <option value="blue">🔵 蓝方</option>
+          </select>
+          <select id="planPerspective" class="analysis-select">
+            <option value="side" selected>本方情报视角</option>
+            <option value="umpire">裁判全知视角</option>
+          </select>
+          <select id="planMode" class="analysis-select">
+            <option value="economical" selected>经济（省弹）</option>
+            <option value="decisive">决胜（强杀伤）</option>
+          </select>
+          <input id="planAmmoBudget" type="number" min="1" placeholder="弹药预算(可选)" class="analysis-input" title="留空使用全部可用弹药">
+        </div>
+        <div class="analysis-controls">
+          <button id="btnGeneratePlan" class="btn btn-primary btn-small">生成打击方案</button>
+          <button id="btnApplyPlan" class="btn btn-success btn-small">应用方案</button>
+          <button id="btnApplySelected" class="btn btn-secondary btn-small">仅应用勾选</button>
+        </div>
+        <div id="planStatus" class="analysis-status">方案复用统一交战模型估算命中/穿甲/耗弹，并在地图绘制分配箭头与推荐阵位</div>
+        <div id="planList" class="analysis-content"></div>
+      </section>
+
+      <section class="panel-section" data-module-id="bda">
+        <h3>🩺 战后毁伤评估</h3>
+        <div class="analysis-controls">
+          <select id="bdaSide" class="analysis-select">
+            <option value="red">🔴 红方视角</option>
+            <option value="blue">🔵 蓝方视角</option>
+          </select>
+          <select id="bdaPerspective" class="analysis-select">
+            <option value="side" selected>本方视角</option>
+            <option value="umpire">裁判全知</option>
+          </select>
+          <button id="btnRefreshBda" class="btn btn-secondary btn-small">刷新</button>
+          <label class="analysis-check"><input id="bdaOverlayToggle" type="checkbox"> 地图标记</label>
+        </div>
+        <div class="analysis-controls">
+          <button id="btnExportBdaJson" class="btn btn-secondary btn-small">导出 JSON</button>
+          <button id="btnExportBdaMd" class="btn btn-secondary btn-small">导出 MD</button>
+          <button id="btnExportBdaCsv" class="btn btn-secondary btn-small">导出 CSV</button>
+        </div>
+        <div id="bdaStatus" class="analysis-status">贝叶斯后验融合命中事件与观测证据；本方视角未观测目标会标记为未确认</div>
+        <div id="bdaContent" class="analysis-content"></div>
+      </section>
+
       <section class="panel-section" data-module-id="conclusion">
         <h3>🏆 推演结论</h3>
         <div id="conclusion" class="conclusion">
@@ -671,31 +786,33 @@
     })();
   </script>
   <!-- 攻击动画 -->
-  <script src="js/AttackAnimations.js?v=31"></script>
+  <script src="js/AttackAnimations.js?v=35"></script>
   <!-- 共享坐标服务 -->
-  <script src="../shared/CoordinateMath.js?v=31"></script>
+  <script src="../shared/CoordinateMath.js?v=35"></script>
   <!-- 场景抽象 -->
-  <script src="js/scene/SceneAdapter.js?v=31"></script>
-  <script src="js/scene/SceneRegistry.js?v=31"></script>
-  <script src="js/scene/ModelLibrary.js?v=31"></script>
-  <script src="js/scene/TerrainStyler.js?v=31"></script>
-  <script src="js/scene/TerrainTextures.js?v=31"></script>
-  <script src="js/scene/TerrainLegend.js?v=31"></script>
+  <script src="js/scene/SceneAdapter.js?v=35"></script>
+  <script src="js/scene/SceneRegistry.js?v=35"></script>
+  <script src="js/scene/ModelLibrary.js?v=35"></script>
+  <script src="js/scene/TerrainStyler.js?v=35"></script>
+  <script src="js/scene/TerrainTextures.js?v=35"></script>
+  <script src="js/scene/TerrainLegend.js?v=35"></script>
   <!-- 客户端核心接缝：事件总线 / 状态 / 命令客户端 / 反馈 / 引导 / 回放 -->
-  <script src="js/core/EventBus.js?v=31"></script>
-  <script src="js/core/AppState.js?v=31"></script>
-  <script src="js/core/CommandClient.js?v=31"></script>
-  <script src="js/core/Toast.js?v=31"></script>
-  <script src="js/core/ReplayController.js?v=31"></script>
-  <script src="js/core/WorkflowGuide.js?v=31"></script>
-  <script src="js/core/SituationPanel.js?v=31"></script>
-  <script src="js/core/DockableModules.js?v=31"></script>
+  <script src="js/core/EventBus.js?v=35"></script>
+  <script src="js/core/AppState.js?v=35"></script>
+  <script src="js/core/CommandClient.js?v=35"></script>
+  <script src="js/core/Toast.js?v=35"></script>
+  <script src="js/core/ReplayController.js?v=35"></script>
+  <script src="js/core/WorkflowGuide.js?v=35"></script>
+  <script src="js/core/SituationPanel.js?v=35"></script>
+  <script src="js/core/DockableModules.js?v=35"></script>
   <!-- 主程序 -->
-  <script src="js/Map2D.js?v=31"></script>
-  <script src="js/View3D.js?v=31"></script>
-  <script src="js/AirDuel.js?v=31"></script>
-  <script src="js/EquipmentPanel.js?v=31"></script>
-  <script src="js/StatsPanel.js?v=31"></script>
-  <script src="js/main.js?v=31"></script>
+  <script src="js/Map2D.js?v=35"></script>
+  <script src="js/View3D.js?v=35"></script>
+  <script src="js/AirDuel.js?v=35"></script>
+  <script src="js/EquipmentPanel.js?v=35"></script>
+  <script src="js/StatsPanel.js?v=35"></script>
+  <script src="js/TacticalOverlay.js?v=35"></script>
+  <script src="js/AnalysisPanels.js?v=35"></script>
+  <script src="js/main.js?v=35"></script>
 </body>
 </html>

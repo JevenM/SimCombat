@@ -221,8 +221,10 @@ interface SceneAdapter {
 
 ## 六、风险与约束
 
-- 不修改 `v1`，不触碰历史回放 JSON。
+- 已移除旧版 `v1` 原型及根目录遗留依赖；不触碰历史回放 JSON。
 - 保持旧 WebSocket 命令名兼容；回放兼容 `type/equipmentType` 双字段。
 - 模型资源缺失时必须降级到现有几何体/SVG，不能导致页面不可用。
 - 坐标策略切换（锁定 vs 重投影）必须通过用户确认，避免静默改变战场态势。
 - 所有 `dispose` 必须覆盖 Three.js 几何体、材质、纹理、Leaflet 图层和定时器。
+
+- **已落地（第十九轮·打击闭环 MVP）**：新增 `Prng`、`WeaponProfiles`、`CombatResolver`（统一直射/间瞄/航炮、穿甲/克制/掩护/压制/环境/弹药）、`ScenarioSchema`/`ObjectiveSystem`（想定 v2、胜负条件、ROE）、`OperationalAssessment`（红蓝/裁判视角评估与威胁排序）、`StrikePlanner`（复用预览、经济/决胜模式、yalps MIT 整数规划+贪心回退、避免过度击杀、推荐射击阵位）、`BdaAssessor`（离散贝叶斯后验、视角隔离、证据链、再打击建议、效率/过度击杀汇总）；`Simulation`/`CombatSystem`/`SmartTacticalAI`/`BehaviorTree` 统一裁决并消费弹药/ROE/压制/目标分配；新增 `planning` 命令处理器与 `setScenarioSettings/setSideRoe/setUnitRoe/getOperationalAssessment/planStrike/applyStrikePlan/getBdaReport`；客户端新增 `TacticalOverlay`、`AnalysisPanels`、三个右侧模块与推演规则设置、BDA 导出/时间线跳转；新增 `docs/COMBAT_MODELS.md`、`THIRD_PARTY_NOTICES.md`，并安装 game-architect / game-engine-patterns / ecs-architecture / systems-thinking-skill 四个开源技能；补齐回放三视角 BDA 快照保存/加载、回放结束毁伤评估入口、地图右键快捷指挥菜单与 Shift/Ctrl 多选；移除旧版 v1 原型及根目录遗留依赖。

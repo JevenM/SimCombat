@@ -18,9 +18,15 @@ function clearScene(sim) {
     blueDamage: 0,
     redUnits: 0,
     blueUnits: 0,
+    redShots: 0, blueShots: 0,
+    redHits: 0, blueHits: 0,
+    redAmmoUsed: 0, blueAmmoUsed: 0,
+    redKills: 0, blueKills: 0,
     startTime: null,
     endTime: null
   };
+  if (sim.intel) sim.intel = { red: new Map(), blue: new Map() };
+  if (sim.bda) sim.bda.reset();
   sim.replay = [];
 }
 

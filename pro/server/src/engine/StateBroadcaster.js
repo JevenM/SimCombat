@@ -121,7 +121,11 @@ class StateBroadcaster {
       updated,
       removed,
       combatEvents: state.combatEvents,
-      duel: state.duel
+      duel: state.duel,
+      environment: state.environment,
+      victory: state.victory,
+      sideRoe: state.sideRoe,
+      seed: state.seed
     };
 
     const trailsJson = JSON.stringify(state.trails || []);
